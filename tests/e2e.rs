@@ -79,11 +79,14 @@ fn run_includes_a_test_written_after_the_last_analyze() {
         .assert()
         .success();
 
-    // A test that did not exist when analyze ran.
+    // A test that did not exist when analyze ran. It deliberately FAILS, so
+    // that the exit status of `run` is live proof of whether nextest actually
+    // executed it -- a passing injected test can't distinguish "genuinely ran"
+    // from "silently excluded but everything else still passed."
     let lib_rs = workspace.join("src/lib.rs");
     let mut contents = std::fs::read_to_string(&lib_rs).unwrap();
     contents.push_str(
-        "\n#[test]\nfn brand_new_test_written_after_analyze() {\n    assert_eq!(2 + 2, 4);\n}\n",
+        "\n#[test]\nfn brand_new_test_written_after_analyze() {\n    assert_eq!(2 + 2, 5);\n}\n",
     );
     std::fs::write(&lib_rs, contents).unwrap();
 
@@ -95,22 +98,27 @@ fn run_includes_a_test_written_after_the_last_analyze() {
     // `--allow-stale` is required regardless of this feature. That check is
     // pre-existing and orthogonal to new-test inclusion; it's exercised here,
     // not bypassed.
+    //
+    // With new-test inclusion active, nextest must actually run the new
+    // (failing) test, so `run` must fail. If the new test were silently
+    // excluded, `run` would succeed instead -- so this exit-status assertion
+    // is live proof of execution, not just of filter-construction state.
     let output = Command::cargo_bin("testsweeper")
         .unwrap()
         .current_dir(&workspace)
         .args(["run", "p95", "--allow-stale"])
         .assert()
-        .success();
+        .failure();
     let stderr = String::from_utf8(output.get_output().stderr.clone()).unwrap();
     assert!(
         stderr.contains("including tests new since last analyze"),
         "run must report new-test inclusion was active: {stderr}"
     );
 
-    // --known-only must NOT run the new test. Exit status alone can't prove
-    // that (the injected test always passes, so `run` would succeed either
-    // way), so assert on the Disabled-arm message instead of the Active-arm
-    // one asserted above.
+    // --known-only must NOT run the new (failing) test, so `run` must
+    // succeed. If nextest ran it anyway, this command would fail too -- so
+    // this exit-status assertion is live proof of exclusion, not just of the
+    // Disabled-arm message below.
     let output = Command::cargo_bin("testsweeper")
         .unwrap()
         .current_dir(&workspace)

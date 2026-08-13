@@ -125,6 +125,116 @@ fn mutate_scores_and_reorders_the_ambiguous_middle() {
     );
 }
 
+/// Directly exercises the property the timeout mechanism exists for: a test
+/// that genuinely never returns must still resolve to a Killed outcome in
+/// bounded time, with the real OS process actually gone afterward -- not
+/// left running as an orphan (nextest owns and can reach its own child;
+/// `SystemRunner`'s own `child.kill()` cannot, since the test binary is
+/// nextest's child, not `SystemRunner`'s). Unlike `mutate_scores_and_
+/// reorders_the_ambiguous_middle` above, this doesn't depend on cargo-mutants
+/// happening to generate a mutation that causes a hang -- the fixture's test
+/// hangs unconditionally, so the property under test is exercised every run,
+/// not probabilistically.
+#[test]
+#[ignore = "requires cargo-nextest; set TESTSWEEPER_E2E=1"]
+fn a_genuinely_hanging_candidate_is_terminated_and_scored_killed() {
+    if std::env::var("TESTSWEEPER_E2E").as_deref() != Ok("1") {
+        eprintln!("skipping: set TESTSWEEPER_E2E=1 to run the real-tool fixture");
+        return;
+    }
+
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/testsweeper/e2e-fixtures/mutate-hang");
+    write_hanging_fixture(&workspace);
+    let scratch = workspace.parent().unwrap().join("mutate-hang-scratch");
+
+    let build = assert_cmd::Command::new("cargo")
+        .current_dir(&workspace)
+        .args(["build", "--tests"])
+        .assert()
+        .success();
+    drop(build);
+
+    let scratch = testsweeper::rust::ScratchWorkspace::prepare(&workspace, &scratch).unwrap();
+    // A real, trivially-applicable diff (touches a doc comment, not the
+    // hanging loop itself) -- what's mutated is irrelevant here; only that
+    // `run_mutant`'s apply/build/test/revert cycle runs for real.
+    let mutant = testsweeper::rust::GeneratedMutant {
+        mutant_id: "src/lib.rs:1:1: no-op".to_owned(),
+        file: "src/lib.rs".to_owned(),
+        span: testsweeper::rust::SourceSpan::new(1, 1, 1, 1),
+        genre: "FnValue".to_owned(),
+        diff: "--- src/lib.rs\n+++ src/lib.rs\n@@ -1 +1 @@\n-// original\n+// mutated\n".to_owned(),
+    };
+    let candidate = testsweeper::rust::DiscoveredTest {
+        key: testsweeper::model::TestKey {
+            package_id: "hang-fixture".to_owned(),
+            target_kind: "lib".to_owned(),
+            target_name: "hang_fixture".to_owned(),
+            binary_id: "hang_fixture".to_owned(),
+            name: "hangs_forever".to_owned(),
+            build_platform: testsweeper::model::BuildPlatform::Host,
+        },
+        binary_path: workspace.join("target/debug/hang_fixture"),
+        cwd: workspace.clone(),
+        ignored: false,
+    };
+
+    let started = std::time::Instant::now();
+    let results = testsweeper::rust::run_mutant(
+        &testsweeper::process::SystemRunner,
+        &scratch,
+        &mutant,
+        &[candidate],
+        &[],
+        &scratch.root.join("mutate-config"),
+    )
+    .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0].1,
+        testsweeper::store::MutantOutcome::Killed,
+        "a hanging candidate must be scored Killed, not left unscored or aborted"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(80),
+        "nextest's own slow-timeout (45s) must resolve this well before the 90s outer \
+         backstop; took {elapsed:?}"
+    );
+
+    // The real proof this isn't just "the outer process died": the actual
+    // test binary process, nextest's child (not SystemRunner's), must not
+    // still be running as an orphan.
+    let ps = std::process::Command::new("ps")
+        .args(["-eo", "ppid,command"])
+        .output()
+        .unwrap();
+    let ps_output = String::from_utf8_lossy(&ps.stdout);
+    assert!(
+        !ps_output
+            .lines()
+            .any(|line| line.trim_start().starts_with("1 ") && line.contains("hang_fixture")),
+        "the hung test binary must not survive as an orphan reparented to init: {ps_output}"
+    );
+}
+
+fn write_hanging_fixture(root: &std::path::Path) {
+    let _ = std::fs::remove_dir_all(root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"hang-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "// original\n\n#[test]\nfn hangs_forever() {\n    loop {\n        std::thread::sleep(std::time::Duration::from_millis(50));\n    }\n}\n",
+    )
+    .unwrap();
+}
+
 fn fixture_source() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspace")
 }

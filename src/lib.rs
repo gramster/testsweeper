@@ -55,6 +55,30 @@ fn run_with_signal_handler(
                 cancelled,
             )
         }
+        Command::Mutate {
+            campaign,
+            mutants_budget,
+            include_mandatory,
+            refresh,
+        } => {
+            let request = workflow::MutateRequest::from_cli(
+                campaign.map(testsweeper_campaign_id),
+                mutants_budget,
+                include_mandatory,
+                refresh,
+            )?;
+            let mut store = Store::open(request.work_dir.join("cache.sqlite"))
+                .map_err(workflow::WorkflowError::from)?;
+            let summary = workflow::run_mutate(&SystemRunner, &mut store, request)?;
+            println!(
+                "mutate: {} mutants generated, {} tested, {} dropped by budget, {} unviable",
+                summary.mutants_generated,
+                summary.mutants_tested,
+                summary.mutants_dropped_by_budget,
+                summary.mutants_unviable
+            );
+            Ok(())
+        }
         Command::Report { campaign } => {
             let cwd = std::env::current_dir()?;
             let work_dir = workflow::workspace_work_dir(&cwd)?;

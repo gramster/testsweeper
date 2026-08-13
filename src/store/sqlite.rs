@@ -311,6 +311,34 @@ impl Store {
         Ok(mutants)
     }
 
+    /// Discards every mutant and mutant result recorded for `campaign_id`.
+    /// This is what `mutate --refresh` uses to start a campaign's mutation
+    /// testing over from scratch. Both tables are cleared explicitly rather
+    /// than relying on `mutant_results`' `ON DELETE CASCADE`, since this
+    /// connection never enables `PRAGMA foreign_keys` (SQLite's default is
+    /// off), so the cascade would not fire and the results would be
+    /// orphaned instead of deleted.
+    pub fn clear_mutants(&mut self, campaign_id: &CampaignId) -> StoreResult<()> {
+        let now = now_timestamp()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "DELETE FROM mutant_results WHERE campaign_id = ?1",
+            params![campaign_id.0],
+        )?;
+        transaction.execute(
+            "DELETE FROM mutants WHERE campaign_id = ?1",
+            params![campaign_id.0],
+        )?;
+        transaction.execute(
+            "UPDATE campaigns SET updated_at = ?2 WHERE id = ?1",
+            params![campaign_id.0, now],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn intern_elements(
         &mut self,
         campaign_id: &CampaignId,

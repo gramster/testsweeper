@@ -143,6 +143,46 @@ fn mutant_results_resume_and_score_correctly() {
 }
 
 #[test]
+fn clear_mutants_discards_the_campaigns_mutants_and_their_results() {
+    let temp = tempdir().unwrap();
+    let mut store = Store::open(temp.path().join("cache.sqlite")).unwrap();
+    let campaign = store
+        .begin_or_resume(&seed("sha256:first", "semantic-a"), RefreshMode::Reuse)
+        .unwrap();
+    let other = store
+        .begin_or_resume(&seed("sha256:second", "semantic-b"), RefreshMode::Reuse)
+        .unwrap();
+    let mutant = MutantRecord {
+        mutant_id: "src/lib.rs:2:5: replace foo -> bool with true".to_owned(),
+        file: "src/lib.rs".to_owned(),
+        span: testsweeper::rust::SourceSpan::new(2, 5, 4, 1),
+        genre: "FnValue".to_owned(),
+        diff: "--- a\n+++ b\n".to_owned(),
+    };
+    for id in [&campaign.id, &other.id] {
+        store.save_mutant(id, &mutant).unwrap();
+        store
+            .save_mutant_result(
+                id,
+                &mutant.mutant_id,
+                &test_key("crate::a"),
+                MutantOutcome::Killed,
+            )
+            .unwrap();
+    }
+
+    store.clear_mutants(&campaign.id).unwrap();
+
+    assert!(store.stored_mutants(&campaign.id).unwrap().is_empty());
+    assert!(
+        store.mutant_results(&campaign.id).unwrap().is_empty(),
+        "results must be deleted too, not orphaned by a cascade that never fires"
+    );
+    assert_eq!(store.stored_mutants(&other.id).unwrap(), vec![mutant]);
+    assert_eq!(store.mutant_results(&other.id).unwrap().len(), 1);
+}
+
+#[test]
 fn mutant_writes_make_their_campaign_the_latest() {
     let temp = tempdir().unwrap();
     let mut store = Store::open(temp.path().join("cache.sqlite")).unwrap();

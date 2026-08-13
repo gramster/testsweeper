@@ -34,6 +34,16 @@ pub enum Command {
         #[arg(last = true)]
         cargo_args: Vec<String>,
     },
+    Mutate {
+        #[arg(long)]
+        campaign: Option<String>,
+        #[arg(long, default_value_t = 300)]
+        mutants_budget: usize,
+        #[arg(long)]
+        include_mandatory: bool,
+        #[arg(long)]
+        refresh: bool,
+    },
     Report {
         #[arg(long)]
         campaign: Option<String>,

@@ -795,6 +795,371 @@ pub fn run_portfolio(
     )
 }
 
+#[derive(Clone, Debug)]
+pub struct MutateRequest {
+    pub campaign: Option<crate::model::CampaignId>,
+    pub cwd: PathBuf,
+    pub workspace_root: PathBuf,
+    pub work_dir: PathBuf,
+    pub scratch_root: PathBuf,
+    pub mutants_budget: usize,
+    pub include_mandatory: bool,
+    pub refresh: bool,
+}
+
+impl MutateRequest {
+    pub fn from_cli(
+        campaign: Option<crate::model::CampaignId>,
+        mutants_budget: usize,
+        include_mandatory: bool,
+        refresh: bool,
+    ) -> Result<Self, WorkflowError> {
+        let cwd = std::env::current_dir()?;
+        Self::from_cwd(campaign, mutants_budget, include_mandatory, refresh, &cwd)
+    }
+
+    pub fn from_cwd(
+        campaign: Option<crate::model::CampaignId>,
+        mutants_budget: usize,
+        include_mandatory: bool,
+        refresh: bool,
+        cwd: &Path,
+    ) -> Result<Self, WorkflowError> {
+        let cwd = absolutize(cwd.to_path_buf())?;
+        let layout = workspace_layout(&cwd.join("Cargo.toml"))?;
+        let work_dir = layout.workspace_root.join("target/testsweeper");
+        Ok(Self {
+            campaign,
+            scratch_root: mutate_scratch_root(&layout.workspace_root),
+            workspace_root: layout.workspace_root,
+            cwd,
+            work_dir,
+            mutants_budget,
+            include_mandatory,
+            refresh,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MutateSummary {
+    pub mutants_generated: usize,
+    pub mutants_tested: usize,
+    pub mutants_dropped_by_budget: usize,
+    pub mutants_unviable: usize,
+    pub campaign_id: crate::model::CampaignId,
+}
+
+/// Runs mutation testing for one already-analyzed campaign and re-optimizes
+/// it with the resulting per-test quality scores.
+///
+/// Resumable by construction: mutants already listed for the campaign are
+/// reused rather than re-listed and re-sampled, and (mutant, test) pairs
+/// already recorded are skipped, so an interrupted run picks up where it
+/// left off. `--refresh` discards both and starts over.
+pub fn run_mutate(
+    runner: &dyn CommandRunner,
+    store: &mut Store,
+    request: MutateRequest,
+) -> Result<MutateSummary, WorkflowError> {
+    let id = match request.campaign.clone() {
+        Some(id) => id,
+        None => store
+            .latest_campaign_id()?
+            .ok_or(WorkflowError::NoCampaigns)?,
+    };
+    let stored = store.load_campaign(&id)?;
+    if stored.campaign.status != CampaignStatus::Complete {
+        return Err(WorkflowError::CampaignNotComplete(id));
+    }
+
+    let input = optimization_input(
+        store,
+        &stored.campaign,
+        &stored.semantic_fingerprint,
+        &stored.environment,
+    )?;
+    let mut bucket = crate::optimize::ambiguous_middle(&input);
+    if request.include_mandatory {
+        // Scoring-only widening: mandatory tests are selected unconditionally
+        // by the optimizer regardless of their quality score, so measuring
+        // them changes what gets *reported*, never what gets *selected*.
+        bucket.tests.extend(crate::optimize::find_mandatory(&input));
+    }
+    let spans = crate::optimize::covered_spans(
+        &bucket,
+        &stored.campaign.observations,
+        &stored.signal_elements,
+    );
+    let spans_by_test = crate::optimize::covered_spans_by_test(
+        &bucket,
+        &stored.campaign.observations,
+        &stored.signal_elements,
+    );
+
+    if request.refresh {
+        store.clear_mutants(&id)?;
+    }
+    let (mutants, dropped_by_budget) =
+        load_or_generate_mutants(runner, store, &request, &id, &spans)?;
+
+    let completed = store.completed_mutant_results(&id)?;
+    let pending = mutants
+        .iter()
+        .map(|mutant| {
+            let candidates = spans_by_test
+                .iter()
+                .filter(|(_, covered)| {
+                    covered
+                        .iter()
+                        .any(|(file, span)| *file == mutant.file && span.overlaps(mutant.span))
+                })
+                .map(|(key, _)| key.clone())
+                .filter(|key| !completed.contains(&(mutant.mutant_id.clone(), key.clone())))
+                .collect::<Vec<_>>();
+            (mutant, candidates)
+        })
+        .filter(|(_, candidates)| !candidates.is_empty())
+        .collect::<Vec<_>>();
+
+    let mut tested = 0usize;
+    let mut unviable = 0usize;
+    if !pending.is_empty() {
+        let cargo_args: Vec<String> = stored
+            .metadata
+            .get("cargo_args")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        // The stored observations only carry `TestKey`s; actually invoking a
+        // test needs the `DiscoveredTest` nextest reports. One discovery pass
+        // (a single `cargo nextest list`, not one per test) rebuilds that
+        // mapping from the same source `analyze` itself uses.
+        let catalog = discover_tests(
+            runner,
+            &DiscoveryRequest {
+                cargo_args: cargo_args.clone(),
+                cwd: request.cwd.clone(),
+                tool_config_path: request.work_dir.join("mutate-discovery.toml"),
+            },
+        )?;
+        let discovered = catalog
+            .tests
+            .into_iter()
+            .map(|test| (test.key.clone(), test))
+            .collect::<BTreeMap<_, _>>();
+
+        let scratch =
+            crate::rust::ScratchWorkspace::prepare(&request.workspace_root, &request.scratch_root)?;
+        scratch.recover_if_dirty()?;
+        let tool_config_dir = request.work_dir.join("mutate-config").join(&id.0);
+        for (mutant, keys) in pending {
+            let candidates = keys
+                .iter()
+                .filter_map(|key| discovered.get(key).cloned())
+                .collect::<Vec<_>>();
+            if candidates.is_empty() {
+                continue;
+            }
+            let results = match crate::rust::run_mutant(
+                runner,
+                &scratch,
+                mutant,
+                &candidates,
+                &cargo_args,
+                &tool_config_dir,
+            ) {
+                Ok(results) => results,
+                // A mutant that doesn't compile is "unviable" in
+                // cargo-mutants' own terms: it can neither be killed nor
+                // survive, so it carries no signal about any test. Skip it
+                // and keep going instead of failing the whole run -- an
+                // unviable mutant is an ordinary, expected outcome of
+                // mutating arbitrary code, not an error.
+                Err(crate::rust::MutateRunError::BuildFailed { .. }) => {
+                    unviable += 1;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            for (key, outcome) in results {
+                store.save_mutant_result(&id, &mutant.mutant_id, &key, outcome)?;
+            }
+            tested += 1;
+        }
+    }
+
+    persist_mutation_scored_artifact(store, &id, input)?;
+
+    Ok(MutateSummary {
+        mutants_generated: mutants.len(),
+        mutants_tested: tested,
+        mutants_dropped_by_budget: dropped_by_budget,
+        mutants_unviable: unviable,
+        campaign_id: id,
+    })
+}
+
+/// Reuses the campaign's already-stored mutants when there are any (a
+/// resumed run must not re-list and re-sample, which could pick a different
+/// subset if the source or budget changed), otherwise lists, filters to the
+/// scored bucket's spans, applies the budget, and stores the result.
+fn load_or_generate_mutants(
+    runner: &dyn CommandRunner,
+    store: &mut Store,
+    request: &MutateRequest,
+    id: &crate::model::CampaignId,
+    spans: &[(String, crate::rust::SourceSpan)],
+) -> Result<(Vec<crate::rust::GeneratedMutant>, usize), WorkflowError> {
+    let already_stored = store.stored_mutants(id)?;
+    if !already_stored.is_empty() {
+        let metadata = store.load_campaign(id)?.metadata;
+        let dropped = metadata
+            .get("mutants_dropped_by_budget")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let mutants = already_stored
+            .into_iter()
+            .map(|record| crate::rust::GeneratedMutant {
+                mutant_id: record.mutant_id,
+                file: record.file,
+                span: record.span,
+                genre: record.genre,
+                diff: record.diff,
+            })
+            .collect();
+        return Ok((mutants, usize::try_from(dropped).unwrap_or(usize::MAX)));
+    }
+
+    let output = runner.run(&crate::rust::list_mutants_command(
+        &request.workspace_root,
+        &[],
+    ))?;
+    if !output.success() {
+        return Err(WorkflowError::MutantListFailed {
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+    let generated = crate::rust::parse_mutants_list(&output.stdout)?;
+    let candidates = crate::optimize::candidate_mutants(&generated, spans);
+    let (budgeted, dropped) =
+        crate::optimize::apply_budget(candidates, request.mutants_budget, &id.0);
+    for mutant in &budgeted {
+        store.save_mutant(
+            id,
+            &crate::store::MutantRecord {
+                mutant_id: mutant.mutant_id.clone(),
+                file: mutant.file.clone(),
+                span: mutant.span,
+                genre: mutant.genre.clone(),
+                diff: mutant.diff.clone(),
+            },
+        )?;
+    }
+    // Recorded so a resumed run -- which never re-lists -- can still report
+    // the drop count honestly instead of claiming nothing was dropped.
+    let mut metadata = store.load_campaign(id)?.metadata;
+    record_mutants_dropped(&mut metadata, dropped);
+    store.update_metadata(id, metadata)?;
+    Ok((budgeted, dropped))
+}
+
+/// Re-runs the optimizer with mutation quality available as a tie-break,
+/// then re-persists and re-renders the campaign's artifact.
+///
+/// This is deliberately not `AnalyzeWorkflow::persist_artifact`: that is a
+/// private `&mut self` method coupled to an `AnalyzeRequest` and to a
+/// campaign *status transition* (`finish_with_metadata`). `mutate` changes
+/// neither the campaign's status nor its collection completeness, so it
+/// reuses the same building blocks with `update_metadata` instead.
+fn persist_mutation_scored_artifact(
+    store: &mut Store,
+    id: &crate::model::CampaignId,
+    input: OptimizationInput,
+) -> Result<(), WorkflowError> {
+    let results = store.mutant_results(id)?;
+    let scores = crate::optimize::quality_scores(&results);
+    let mut scored_input = input;
+    for test in &mut scored_input.tests {
+        test.mutation_quality = scores.get(&test.key).copied();
+    }
+    let mut optimized = optimize(&scored_input)?;
+
+    // Reload: the mutant results saved above bumped the campaign's
+    // updated_at, and metadata must be re-read rather than reused from the
+    // copy loaded at the start of the run.
+    let stored = store.load_campaign(id)?;
+    let mut metadata = stored.metadata.clone();
+
+    // `mutate` never re-runs Exact's fresh-coverage validation -- it does not
+    // collect coverage at all -- so the campaign's existing certification is
+    // carried forward unchanged rather than dropped. Dropping it would
+    // silently downgrade a certified campaign to "unverified" on every later
+    // `report`, and `write_portfolio_manifests_with_fingerprint_inputs`
+    // would delete the runnable `portfolio-exact.json` along with it. The
+    // stored fingerprint inputs are carried forward for the same reason
+    // `report()` preserves them on a plain re-render: without them a rewritten
+    // manifest becomes unverifiable and `run` refuses it.
+    let previous = load_report_state(&metadata)?;
+    let validation = previous
+        .as_ref()
+        .and_then(|(envelope, _)| envelope.analysis.validation.clone());
+    let fingerprint_inputs = previous.and_then(|(_, inputs)| inputs);
+    optimized.exact.verified = validation
+        .as_ref()
+        .is_some_and(|validation| validation.verified);
+
+    let signal_elements = stored
+        .signal_elements
+        .into_iter()
+        .map(signal_element_v1)
+        .collect();
+    let mut analysis = AnalysisArtifactV1::try_from_models(
+        &stored.campaign,
+        signal_elements,
+        &portfolios(&optimized),
+        &optimized.pareto,
+        validation,
+        Vec::new(),
+    )?;
+    analysis.baseline_wall_time_ms = metadata
+        .get("baseline_wall_time_ms")
+        .and_then(Value::as_u64);
+    let envelope = ArtifactEnvelope::v1(analysis);
+
+    // Same ordering rule as `persist_artifact`: the database records the
+    // report state before any file claiming a verified Exact manifest can
+    // appear on disk.
+    persist_report_state(&mut metadata, &envelope, fingerprint_inputs.clone())?;
+    store.update_metadata(id, metadata)?;
+
+    let work_dir = stored_work_dir(&stored.metadata)?;
+    std::fs::create_dir_all(&work_dir)?;
+    save_json(work_dir.join("artifact.json"), &envelope)?;
+    write_all_renderers_with_fingerprint_inputs(&envelope, &work_dir, fingerprint_inputs.as_ref())?;
+    Ok(())
+}
+
+/// The mutate scratch copy lives outside the workspace, in a directory
+/// derived deterministically from the workspace root so repeated runs on the
+/// same workspace reuse the same location.
+///
+/// It deliberately does *not* live under `target/testsweeper/`:
+/// `ScratchWorkspace::prepare` refuses (by design, as the safety boundary
+/// that keeps this feature from ever touching the real source tree) any
+/// scratch root nested inside the source root it copies from, since it
+/// `remove_dir_all`s the scratch root before copying into it.
+fn mutate_scratch_root(workspace_root: &Path) -> PathBuf {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    workspace_root.hash(&mut hasher);
+    std::env::temp_dir().join(format!(
+        "testsweeper-mutate-scratch-{:016x}",
+        hasher.finish()
+    ))
+}
+
 #[derive(Debug, Error)]
 pub enum WorkflowError {
     #[error(transparent)]
@@ -839,6 +1204,16 @@ pub enum WorkflowError {
     UncertifiedPortfolio,
     #[error("no campaigns are available to report")]
     NoCampaigns,
+    #[error("campaign {0:?} is not complete; run analyze first")]
+    CampaignNotComplete(crate::model::CampaignId),
+    #[error("`cargo mutants --list` failed: {stderr}")]
+    MutantListFailed { stderr: String },
+    #[error(transparent)]
+    MutantList(#[from] crate::rust::MutantListError),
+    #[error(transparent)]
+    Scratch(#[from] crate::rust::ScratchError),
+    #[error(transparent)]
+    MutateRun(#[from] crate::rust::MutateRunError),
     #[error("portfolio command `{command}` exited with status {status}")]
     PortfolioFailed { command: String, status: i32 },
 }
@@ -1264,6 +1639,18 @@ fn record_baseline_wall_time(metadata: &mut Value, wall_time_ms: u64) {
     }
 }
 
+fn record_mutants_dropped(metadata: &mut Value, dropped: usize) {
+    let dropped = json!(u64::try_from(dropped).unwrap_or(u64::MAX));
+    match metadata {
+        Value::Object(object) => {
+            object.insert("mutants_dropped_by_budget".to_owned(), dropped);
+        }
+        _ => {
+            *metadata = json!({ "mutants_dropped_by_budget": dropped });
+        }
+    }
+}
+
 fn load_report_state(
     metadata: &Value,
 ) -> Result<Option<(ArtifactEnvelope, Option<Value>)>, WorkflowError> {
@@ -1367,8 +1754,9 @@ mod tests {
     use crate::store::Store;
 
     use super::{
-        AnalyzeRequest, AnalyzeWorkflow, CollectorApi, RunPortfolioRequest, WorkflowError, report,
-        run_portfolio, stored_work_dir, test_key, validate_exact, workspace_work_dir,
+        AnalyzeRequest, AnalyzeWorkflow, CollectorApi, RunPortfolioRequest, WorkflowError,
+        load_report_state, report, run_mutate, run_portfolio, stored_work_dir, test_key,
+        validate_exact, workspace_work_dir,
     };
 
     #[test]
@@ -2008,6 +2396,424 @@ mod tests {
         assert!(validation.missing[&SignalFamily::Branches].is_empty());
         assert!(validation.unexpected[&SignalFamily::Branches].is_empty());
     }
+
+    #[test]
+    fn mutate_scores_only_the_tests_whose_own_coverage_reaches_each_mutant() {
+        let temp = tempdir().unwrap();
+        let scratch = tempdir().unwrap();
+        write_mutable_workspace(temp.path());
+        let campaign_id = complete_fake_campaign(temp.path());
+        let runner = MutateFakeRunner::new(vec!["covers_shared".to_owned()]);
+        let mut store = Store::open(temp.path().join("cache.sqlite")).unwrap();
+
+        let summary = run_mutate(
+            &runner,
+            &mut store,
+            mutate_request(temp.path(), scratch.path(), true, false),
+        )
+        .unwrap();
+
+        assert_eq!(
+            summary,
+            super::MutateSummary {
+                mutants_generated: 2, // the third generated mutant covers no bucket span
+                mutants_tested: 2,
+                mutants_dropped_by_budget: 0,
+                mutants_unviable: 0,
+                campaign_id: campaign_id.clone(),
+            }
+        );
+
+        let results = store.mutant_results(&campaign_id).unwrap();
+        assert_eq!(
+            results,
+            vec![
+                (
+                    "line-1".to_owned(),
+                    test_key("fixture", "covers_shared"),
+                    crate::store::MutantOutcome::Killed
+                ),
+                (
+                    "line-1".to_owned(),
+                    test_key("fixture", "covers_unique"),
+                    crate::store::MutantOutcome::Survived
+                ),
+                // Only `covers_unique` covers line 3, so it is the only test
+                // the line-3 mutant is applicable to -- the bucket-wide span
+                // union would have wrongly counted `covers_shared` too.
+                (
+                    "line-3".to_owned(),
+                    test_key("fixture", "covers_unique"),
+                    crate::store::MutantOutcome::Survived
+                ),
+            ]
+        );
+        assert_eq!(
+            crate::optimize::quality_scores(&results),
+            BTreeMap::from([
+                (test_key("fixture", "covers_shared"), 1.0),
+                (test_key("fixture", "covers_unique"), 0.0),
+            ])
+        );
+
+        // The campaign's Exact certification must survive re-persisting.
+        let work_dir = temp.path().join("target/testsweeper");
+        let artifact: crate::artifact::ArtifactEnvelope =
+            serde_json::from_slice(&std::fs::read(work_dir.join("artifact.json")).unwrap())
+                .unwrap();
+        assert!(artifact.analysis.validation.as_ref().unwrap().verified);
+        assert!(
+            artifact
+                .analysis
+                .portfolios
+                .iter()
+                .find(|portfolio| portfolio.name == crate::artifact::PortfolioNameV1::Exact)
+                .unwrap()
+                .verified
+        );
+        assert!(work_dir.join("portfolio-exact.json").is_file());
+        // The stored report state -- what `report` re-renders from -- keeps
+        // both the validation and the portfolio fingerprint inputs.
+        let stored = store.load_campaign(&campaign_id).unwrap();
+        let (envelope, fingerprint_inputs) = load_report_state(&stored.metadata).unwrap().unwrap();
+        assert!(envelope.analysis.validation.unwrap().verified);
+        assert!(fingerprint_inputs.is_some());
+    }
+
+    #[test]
+    fn mutate_without_include_mandatory_scores_only_the_ambiguous_middle() {
+        let temp = tempdir().unwrap();
+        let scratch = tempdir().unwrap();
+        write_mutable_workspace(temp.path());
+        let campaign_id = complete_fake_campaign(temp.path());
+        let runner = MutateFakeRunner::new(vec!["covers_shared".to_owned()]);
+        let mut store = Store::open(temp.path().join("cache.sqlite")).unwrap();
+
+        let summary = run_mutate(
+            &runner,
+            &mut store,
+            mutate_request(temp.path(), scratch.path(), false, false),
+        )
+        .unwrap();
+
+        // `covers_unique` is mandatory, so without --include-mandatory it is
+        // outside the bucket: only the line-1 mutant its coverage shares with
+        // `covers_shared` is in scope, and only `covers_shared` is scored.
+        assert_eq!(summary.mutants_generated, 1);
+        assert_eq!(summary.mutants_tested, 1);
+        let results = store.mutant_results(&campaign_id).unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .map(|(_, key, _)| key.name.clone())
+                .collect::<Vec<_>>(),
+            vec!["covers_shared".to_owned()]
+        );
+    }
+
+    #[test]
+    fn mutate_resumes_completed_pairs_and_refresh_regenerates_everything() {
+        let temp = tempdir().unwrap();
+        let scratch = tempdir().unwrap();
+        write_mutable_workspace(temp.path());
+        let campaign_id = complete_fake_campaign(temp.path());
+        let mut store = Store::open(temp.path().join("cache.sqlite")).unwrap();
+        run_mutate(
+            &MutateFakeRunner::new(vec!["covers_shared".to_owned()]),
+            &mut store,
+            mutate_request(temp.path(), scratch.path(), true, false),
+        )
+        .unwrap();
+
+        let resumed_runner = MutateFakeRunner::new(vec!["covers_shared".to_owned()]);
+        let resumed = run_mutate(
+            &resumed_runner,
+            &mut store,
+            mutate_request(temp.path(), scratch.path(), true, false),
+        )
+        .unwrap();
+
+        assert_eq!(resumed.mutants_generated, 2, "stored mutants are reused");
+        assert_eq!(resumed.mutants_tested, 0, "completed pairs are not re-run");
+        let commands = resumed_runner.commands.lock().unwrap().clone();
+        assert!(
+            commands.is_empty(),
+            "a fully-resumed run runs no commands at all: {commands:?}"
+        );
+
+        let refresh_runner = MutateFakeRunner::new(vec!["covers_unique".to_owned()]);
+        let refreshed = run_mutate(
+            &refresh_runner,
+            &mut store,
+            mutate_request(temp.path(), scratch.path(), true, true),
+        )
+        .unwrap();
+
+        assert_eq!(refreshed.mutants_tested, 2, "--refresh re-tests everything");
+        let commands = refresh_runner.commands.lock().unwrap().clone();
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.starts_with("cargo mutants --list")),
+            "--refresh re-lists mutants: {commands:?}"
+        );
+        // The refreshed outcomes replaced the earlier ones rather than
+        // accumulating alongside them.
+        assert_eq!(
+            crate::optimize::quality_scores(&store.mutant_results(&campaign_id).unwrap()),
+            BTreeMap::from([
+                (test_key("fixture", "covers_shared"), 0.0),
+                (test_key("fixture", "covers_unique"), 1.0),
+            ])
+        );
+    }
+
+    #[test]
+    fn budget_drops_are_reported_on_the_first_run_and_on_every_resumed_run() {
+        let temp = tempdir().unwrap();
+        let scratch = tempdir().unwrap();
+        write_mutable_workspace(temp.path());
+        complete_fake_campaign(temp.path());
+        let mut store = Store::open(temp.path().join("cache.sqlite")).unwrap();
+        let mut request = mutate_request(temp.path(), scratch.path(), true, false);
+        request.mutants_budget = 1;
+
+        let summary = run_mutate(
+            &MutateFakeRunner::new(Vec::new()),
+            &mut store,
+            request.clone(),
+        )
+        .unwrap();
+
+        assert_eq!(summary.mutants_generated, 1);
+        assert_eq!(summary.mutants_dropped_by_budget, 1);
+
+        // A resumed run never re-lists, so the drop count has to come from
+        // what the first run recorded -- reporting 0 would be silent
+        // truncation.
+        let resumed = run_mutate(&MutateFakeRunner::new(Vec::new()), &mut store, request).unwrap();
+
+        assert_eq!(resumed.mutants_dropped_by_budget, 1);
+    }
+
+    #[test]
+    fn mutants_that_do_not_compile_are_skipped_rather_than_failing_the_run() {
+        let temp = tempdir().unwrap();
+        let scratch = tempdir().unwrap();
+        write_mutable_workspace(temp.path());
+        let campaign_id = complete_fake_campaign(temp.path());
+        let mut runner = MutateFakeRunner::new(Vec::new());
+        runner.build_succeeds = false;
+        let mut store = Store::open(temp.path().join("cache.sqlite")).unwrap();
+
+        let summary = run_mutate(
+            &runner,
+            &mut store,
+            mutate_request(temp.path(), scratch.path(), true, false),
+        )
+        .unwrap();
+
+        assert_eq!(summary.mutants_unviable, 2);
+        assert_eq!(summary.mutants_tested, 0);
+        assert!(store.mutant_results(&campaign_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn mutate_refuses_an_incomplete_campaign() {
+        let temp = tempdir().unwrap();
+        let scratch = tempdir().unwrap();
+        write_mutable_workspace(temp.path());
+        let store_path = temp.path().join("cache.sqlite");
+        {
+            let runner = FakeRunner::default();
+            let collector = FakeCollector::new(CollectionStatus::Complete);
+            let mut store = Store::open(&store_path).unwrap();
+            let mut request = AnalyzeRequest::for_workspace(temp.path().join("Cargo.toml"));
+            request.injected_baseline.as_mut().unwrap().status = BaselineStatus::Incomplete;
+            AnalyzeWorkflow::new(&runner, &mut store, &collector)
+                .run(request)
+                .unwrap_err();
+        }
+        let runner = MutateFakeRunner::new(Vec::new());
+        let mut store = Store::open(&store_path).unwrap();
+
+        let error = run_mutate(
+            &runner,
+            &mut store,
+            mutate_request(temp.path(), scratch.path(), false, false),
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, WorkflowError::CampaignNotComplete(_)));
+        assert!(runner.commands.lock().unwrap().is_empty());
+    }
+
+    fn mutate_request(
+        cwd: &std::path::Path,
+        scratch_root: &std::path::Path,
+        include_mandatory: bool,
+        refresh: bool,
+    ) -> super::MutateRequest {
+        let mut request =
+            super::MutateRequest::from_cwd(None, 300, include_mandatory, refresh, cwd).unwrap();
+        // Kept inside the test's own tempdir so the run never touches the
+        // shared system temp location the real CLI derives.
+        request.scratch_root = scratch_root.join("mutate-scratch");
+        request
+    }
+
+    /// Runs a complete fake campaign and interns the two coverage elements
+    /// its observations refer to, giving element 1 a span on line 1 (covered
+    /// by both tests) and element 2 a span on line 3 (covered only by
+    /// `covers_unique`).
+    fn complete_fake_campaign(root: &std::path::Path) -> crate::model::CampaignId {
+        let runner = FakeRunner::default();
+        let collector = FakeCollector::new(CollectionStatus::Complete);
+        let mut store = Store::open(root.join("cache.sqlite")).unwrap();
+        let artifact = AnalyzeWorkflow::new(&runner, &mut store, &collector)
+            .run(AnalyzeRequest::for_workspace(root.join("Cargo.toml")))
+            .unwrap();
+        let id = crate::model::CampaignId(artifact.analysis.campaign.id.clone());
+        let assignments = store
+            .intern_elements(
+                &id,
+                &[signal_element_descriptor(1), signal_element_descriptor(3)],
+            )
+            .unwrap();
+        assert_eq!(
+            assignments.values().copied().collect::<Vec<_>>(),
+            vec![1, 2],
+            "the fake observations reference element ids 1 and 2"
+        );
+        id
+    }
+
+    fn signal_element_descriptor(line: u32) -> crate::model::SignalElementDescriptor {
+        crate::model::SignalElementDescriptor {
+            family: SignalFamily::Regions,
+            canonical_key: format!("src/lib.rs:{line}:1-{line}:40#0"),
+            display: BTreeMap::from([
+                ("path".to_owned(), "src/lib.rs".to_owned()),
+                ("start_line".to_owned(), line.to_string()),
+                ("start_col".to_owned(), "1".to_owned()),
+                ("end_line".to_owned(), line.to_string()),
+                ("end_col".to_owned(), "40".to_owned()),
+            ]),
+        }
+    }
+
+    fn write_mutable_workspace(root: &std::path::Path) {
+        write_minimal_workspace(root);
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn fixture() -> bool { true }\n\npub fn other() -> bool { false }\n",
+        )
+        .unwrap();
+    }
+
+    struct MutateFakeRunner {
+        commands: Arc<Mutex<Vec<String>>>,
+        killing_tests: Vec<String>,
+        build_succeeds: bool,
+    }
+
+    impl MutateFakeRunner {
+        fn new(killing_tests: Vec<String>) -> Self {
+            Self {
+                commands: Arc::default(),
+                killing_tests,
+                build_succeeds: true,
+            }
+        }
+    }
+
+    impl CommandRunner for MutateFakeRunner {
+        fn run(&self, spec: &CommandSpec) -> Result<CommandOutput, ProcessError> {
+            let command = spec.display();
+            self.commands.lock().unwrap().push(command.clone());
+            let (status, stdout) = if command.starts_with("cargo mutants --list") {
+                (0, MUTANTS_LIST_JSON.as_bytes().to_vec())
+            } else if command.starts_with("cargo nextest list") {
+                (0, NEXTEST_LIST_JSON.as_bytes().to_vec())
+            } else if command.starts_with("cargo build") {
+                (i32::from(!self.build_succeeds), Vec::new())
+            } else if command.starts_with("cargo nextest run") {
+                let killed = self
+                    .killing_tests
+                    .iter()
+                    .any(|name| command.contains(&format!(" {name} --exact")));
+                // 100 is nextest's "the run completed but tests failed" exit
+                // code -- the only status that means the mutant was killed.
+                (if killed { 100 } else { 0 }, Vec::new())
+            } else {
+                (0, Vec::new())
+            };
+            Ok(CommandOutput {
+                status,
+                stdout,
+                stderr: Vec::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+            })
+        }
+    }
+
+    /// Three mutants: one on line 1 (covered by both fake tests), one on
+    /// line 3 (covered only by `covers_unique`), and one on line 99 that no
+    /// observation covers, so span filtering must drop it.
+    const MUTANTS_LIST_JSON: &str = r#"[
+        {
+            "name": "line-1",
+            "file": "src/lib.rs",
+            "genre": "FnValue",
+            "span": {"start": {"line": 1, "column": 1}, "end": {"line": 1, "column": 34}},
+            "diff": "--- src/lib.rs\n+++ replace fixture -> bool with false\n@@ -1 +1 @@\n-pub fn fixture() -> bool { true }\n+pub fn fixture() -> bool { false }\n"
+        },
+        {
+            "name": "line-3",
+            "file": "src/lib.rs",
+            "genre": "FnValue",
+            "span": {"start": {"line": 3, "column": 1}, "end": {"line": 3, "column": 33}},
+            "diff": "--- src/lib.rs\n+++ replace other -> bool with true\n@@ -3 +3 @@\n-pub fn other() -> bool { false }\n+pub fn other() -> bool { true }\n"
+        },
+        {
+            "name": "line-99",
+            "file": "src/lib.rs",
+            "genre": "FnValue",
+            "span": {"start": {"line": 99, "column": 1}, "end": {"line": 99, "column": 10}},
+            "diff": "--- src/lib.rs\n+++ never applied\n@@ -99 +99 @@\n-uncovered\n+mutated\n"
+        }
+    ]"#;
+
+    const NEXTEST_LIST_JSON: &str = r#"{
+        "rust-build-meta": {
+            "target-directory": "/tmp/target",
+            "base-output-directories": ["debug"],
+            "non-test-binaries": {},
+            "build-script-out-dirs": {},
+            "linked-paths": [],
+            "target-platforms": [],
+            "target-platform": null
+        },
+        "test-count": 2,
+        "rust-suites": {
+            "fixture": {
+                "package-name": "fixture",
+                "binary-id": "fixture",
+                "binary-name": "fixture",
+                "package-id": "path+file:///workspace#fixture@0.1.0",
+                "kind": "lib",
+                "binary-path": "/tmp/target/debug/deps/fixture",
+                "build-platform": "target",
+                "cwd": "/tmp/fixture",
+                "status": "listed",
+                "testcases": {
+                    "covers_shared": {"kind": "test", "ignored": false, "filter-match": {"status": "matches"}},
+                    "covers_unique": {"kind": "test", "ignored": false, "filter-match": {"status": "matches"}}
+                }
+            }
+        }
+    }"#;
 
     struct FakeRunner {
         commands: Arc<Mutex<Vec<String>>>,

@@ -27,7 +27,25 @@ pub enum MutateRunError {
     },
     #[error("build failed for mutant {mutant_id:?}: {stderr}")]
     BuildFailed { mutant_id: String, stderr: String },
+    #[error(
+        "could not run test {test:?} against mutant {mutant_id:?}: `cargo nextest run` exited \
+         with status {status} (a run that fails tests exits {NEXTEST_TEST_RUN_FAILED}), so this \
+         is a harness failure, not a mutant outcome: {stderr}"
+    )]
+    TestRunFailed {
+        mutant_id: String,
+        test: String,
+        status: i32,
+        stderr: String,
+    },
 }
+
+/// `cargo nextest run`'s exit code when the run completed but some test
+/// failed -- the only non-zero status that means "this mutant was killed".
+/// Any other non-zero status (101 for a build or setup error, 4 for no tests
+/// matched, ...) means the run never produced a verdict, and scoring it as a
+/// kill would silently credit every candidate test for a broken harness.
+const NEXTEST_TEST_RUN_FAILED: i32 = 100;
 
 /// Nextest tool-config namespace used for `--tool-config-file`. Duplicated
 /// from `collector.rs`/`baseline.rs` (see the note above `write_one_test_tool_config`).
@@ -67,7 +85,7 @@ pub fn single_test_command(
         "--tool-config-file".to_owned(),
         format!("{TOOL_NAME}:{}", tool_config_path.display()),
         "--package".to_owned(),
-        test.key.package_id.clone(),
+        package_spec(&test.key.package_id),
     ];
     match test.key.target_kind.as_str() {
         "lib" | "proc-macro" => args.push("--lib".to_owned()),
@@ -91,6 +109,33 @@ pub fn single_test_command(
         cwd: scratch_root.to_path_buf(),
         env: BTreeMap::new(),
         stdout_capture: StdoutCapture::Bounded,
+    }
+}
+
+/// Converts cargo's fully-qualified package id into a location-independent
+/// `name@version` package spec.
+///
+/// `TestKey::package_id` is what nextest reports for the *real* workspace:
+/// `path+file:///absolute/path#name@version` for a path dependency. Mutation
+/// testing builds and runs in a scratch *copy* of the workspace at a
+/// different absolute path, where that spec matches no package at all —
+/// cargo then fails with "package ID specification ... did not match any
+/// packages" before running a single test. Since every such failure is a
+/// non-zero exit, it would otherwise be scored as "mutant killed" for every
+/// candidate. The `name@version` form identifies the same package in either
+/// location.
+fn package_spec(package_id: &str) -> String {
+    let Some((url, fragment)) = package_id.rsplit_once('#') else {
+        return package_id.to_owned();
+    };
+    if fragment.contains('@') {
+        return fragment.to_owned();
+    }
+    // Cargo elides the name when it equals the directory name:
+    // `path+file:///absolute/path/name#version`.
+    match url.rsplit_once('/') {
+        Some((_, name)) if !name.is_empty() => format!("{name}@{fragment}"),
+        _ => package_id.to_owned(),
     }
 }
 
@@ -194,10 +239,17 @@ pub fn run_mutant(
                 &tool_config_path,
                 test,
             ))?;
-            let outcome = if output.success() {
-                MutantOutcome::Survived
-            } else {
-                MutantOutcome::Killed
+            let outcome = match output.status {
+                0 => MutantOutcome::Survived,
+                NEXTEST_TEST_RUN_FAILED => MutantOutcome::Killed,
+                status => {
+                    return Err(MutateRunError::TestRunFailed {
+                        mutant_id: mutant.mutant_id.clone(),
+                        test: test.key.name.clone(),
+                        status,
+                        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                    });
+                }
             };
             results.push((test.key.clone(), outcome));
         }
@@ -234,6 +286,7 @@ mod tests {
         build_should_succeed: bool,
         failing_tests: Vec<String>, // test names that should "fail" (mutant killed)
         erroring_tests: Vec<String>, // test names whose run should return a ProcessError
+        harness_error_tests: Vec<String>, // test names whose run exits 101 (could not run)
         calls: Mutex<Vec<Vec<String>>>,
     }
 
@@ -243,6 +296,7 @@ mod tests {
                 build_should_succeed,
                 failing_tests,
                 erroring_tests: Vec::new(),
+                harness_error_tests: Vec::new(),
                 calls: Mutex::new(Vec::new()),
             }
         }
@@ -281,8 +335,14 @@ mod tests {
                 });
             }
             let killed = test_name.is_some_and(|name| self.failing_tests.contains(name));
+            let harness_error =
+                test_name.is_some_and(|name| self.harness_error_tests.contains(name));
             Ok(CommandOutput {
-                status: if killed { 1 } else { 0 },
+                status: match (killed, harness_error) {
+                    (_, true) => 101,
+                    (true, _) => NEXTEST_TEST_RUN_FAILED,
+                    _ => 0,
+                },
                 stdout: Vec::new(),
                 stderr: Vec::new(),
                 stdout_truncated: false,
@@ -442,6 +502,87 @@ mod tests {
             std::fs::read_to_string(scratch.root.join("src/lib.rs")).unwrap(),
             "x\n",
             "scratch workspace must be reverted even when the build fails"
+        );
+    }
+
+    #[test]
+    fn packages_are_selected_by_a_location_independent_spec() {
+        // Mutation testing runs in a *copy* of the workspace at a different
+        // path, so cargo's fully-qualified `path+file:///abs/path#name@version`
+        // package id -- which is what nextest reports and what `TestKey`
+        // stores -- resolves to nothing there ("package ID specification ...
+        // did not match any packages"). Every test run would then fail for
+        // that reason alone and be scored as a kill.
+        let mut test = discovered("some_test");
+        test.key.package_id = "path+file:///real/source/suite#suite@0.1.0".to_owned();
+        let spec = single_test_command(
+            Path::new("/scratch"),
+            &[],
+            Path::new("/scratch/config/some_test.toml"),
+            &test,
+        );
+        let args = spec
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+
+        let package_index = args
+            .iter()
+            .position(|a| a == "--package")
+            .expect("single_test_command must pass --package");
+        assert_eq!(
+            args.get(package_index + 1).map(String::as_str),
+            Some("suite@0.1.0")
+        );
+    }
+
+    #[test]
+    fn package_specs_handle_cargos_name_elided_form() {
+        // Cargo omits the package name from the fragment when it matches the
+        // directory name: `path+file:///abs/path/name#version`.
+        assert_eq!(
+            package_spec("path+file:///real/source/suite#0.1.0"),
+            "suite@0.1.0"
+        );
+        assert_eq!(
+            package_spec("registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0"),
+            "serde@1.0.0"
+        );
+        assert_eq!(package_spec("bare-name"), "bare-name");
+    }
+
+    #[test]
+    fn a_test_command_that_could_not_run_is_an_error_not_a_kill() {
+        // nextest exits 100 when a test run genuinely fails (mutant killed)
+        // and 101 when it could not run the tests at all (build/setup error).
+        // Treating the latter as a kill would silently score every test as
+        // perfect whenever the harness itself is broken.
+        let (_source_temp, scratch_temp, scratch) = prepare_scratch();
+
+        let mut runner = FakeRunner::new(true, Vec::new());
+        runner.harness_error_tests = vec!["cannot_run".to_owned()];
+        let candidates = vec![discovered("cannot_run")];
+        let tool_config_dir = scratch_temp.path().join("config");
+
+        let error = run_mutant(
+            &runner,
+            &scratch,
+            &a_mutant(),
+            &candidates,
+            &[],
+            &tool_config_dir,
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(error, MutateRunError::TestRunFailed { status: 101, .. }),
+            "expected TestRunFailed, got {error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(scratch.root.join("src/lib.rs")).unwrap(),
+            "x\n",
+            "scratch workspace must be reverted even when a test run cannot execute"
         );
     }
 

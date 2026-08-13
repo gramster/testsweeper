@@ -54,6 +54,45 @@ pub fn covered_spans(
     spans
 }
 
+/// Per-test variant of [`covered_spans`]: the (file, span) pairs each
+/// individual bucket test covers, keyed by test.
+///
+/// Deciding which tests a given mutant is applicable to needs per-test
+/// spans, not the bucket-wide union [`covered_spans`] returns: the union
+/// would make every bucket test a candidate for every mutant the bucket
+/// touches anywhere, so tests that never execute the mutated code would be
+/// counted as applicable and (inevitably) as not killing it -- diluting
+/// every test's kill rate with mutants its own coverage never reached.
+pub fn covered_spans_by_test(
+    bucket: &AmbiguousMiddle,
+    observations: &[TestObservation],
+    signal_elements: &[StoredSignalElement],
+) -> BTreeMap<TestKey, Vec<(String, SourceSpan)>> {
+    let by_element: BTreeMap<(SignalFamily, u32), (String, SourceSpan)> = signal_elements
+        .iter()
+        .filter_map(|element| {
+            span_from_display(&element.display)
+                .map(|span| ((element.family, element.element_id), span))
+        })
+        .collect();
+
+    observations
+        .iter()
+        .filter(|observation| bucket.tests.contains(&observation.key))
+        .map(|observation| {
+            let mut spans: Vec<(String, SourceSpan)> = observation
+                .signals
+                .iter()
+                .flat_map(|(family, ids)| ids.iter().map(move |id| (*family, *id)))
+                .filter_map(|element| by_element.get(&element).cloned())
+                .collect();
+            spans.sort();
+            spans.dedup();
+            (observation.key.clone(), spans)
+        })
+        .collect()
+}
+
 fn span_from_display(display: &BTreeMap<String, String>) -> Option<(String, SourceSpan)> {
     let path = display.get("path")?.clone();
     let start_line = display.get("start_line")?.parse().ok()?;
@@ -141,7 +180,7 @@ mod tests {
 
     use super::{
         AmbiguousMiddle, ambiguous_middle, apply_budget, candidate_mutants, covered_spans,
-        quality_scores,
+        covered_spans_by_test, quality_scores,
     };
 
     fn key(name: &str) -> TestKey {
@@ -242,6 +281,39 @@ mod tests {
         assert_eq!(
             spans,
             vec![("src/lib.rs".to_owned(), SourceSpan::new(10, 1, 12, 1))]
+        );
+    }
+
+    #[test]
+    fn covered_spans_by_test_keeps_each_bucket_tests_spans_separate() {
+        let bucket = AmbiguousMiddle {
+            tests: std::collections::BTreeSet::from([key("first"), key("second")]),
+        };
+        let observations = vec![
+            observation(key("first"), &[1]),
+            observation(key("second"), &[2]),
+            observation(key("not_in_bucket"), &[1, 2]),
+        ];
+        let elements = vec![
+            element(1, "src/lib.rs", 10, 12),
+            element(2, "src/lib.rs", 50, 52),
+        ];
+
+        let by_test = covered_spans_by_test(&bucket, &observations, &elements);
+
+        assert_eq!(
+            by_test,
+            BTreeMap::from([
+                (
+                    key("first"),
+                    vec![("src/lib.rs".to_owned(), SourceSpan::new(10, 1, 12, 1))]
+                ),
+                (
+                    key("second"),
+                    vec![("src/lib.rs".to_owned(), SourceSpan::new(50, 1, 52, 1))]
+                ),
+            ]),
+            "a test must only be credited with the spans it covers itself"
         );
     }
 

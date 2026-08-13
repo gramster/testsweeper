@@ -18,6 +18,7 @@ pub use exact::{
 };
 pub use quality::{
     AmbiguousMiddle, ambiguous_middle, apply_budget, candidate_mutants, covered_spans,
+    covered_spans_by_test, quality_scores,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]

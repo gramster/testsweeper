@@ -1,5 +1,6 @@
 mod confidence;
 mod exact;
+mod quality;
 
 use std::collections::BTreeMap;
 
@@ -15,6 +16,7 @@ pub use exact::{
     ExactResult, OptimizationInput, OptimizationTest, SignalSet, build_exact, find_dominated,
     find_mandatory, unique_element_providers,
 };
+pub use quality::{AmbiguousMiddle, ambiguous_middle};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OptimizationResult {

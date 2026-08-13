@@ -4,8 +4,8 @@ use askama::Template;
 use serde::Serialize;
 
 use crate::artifact::{
-    ArtifactEnvelope, CampaignPhaseV1, CampaignStatusV1, OutcomeV1, PortfolioNameV1,
-    SelectionEvidenceV1, SignalFamilyV1, TestKeyV1,
+    ArtifactEnvelope, CampaignPhaseV1, CampaignStatusV1, MutationSummaryV1, OutcomeV1,
+    PortfolioNameV1, SelectionEvidenceV1, SignalFamilyV1, TestKeyV1,
 };
 use crate::report::{RenderError, Renderer};
 
@@ -31,6 +31,18 @@ pub struct HtmlReportData {
     pub coverage: Vec<HtmlCoverageRow>,
     pub runs: Vec<HtmlRunRow>,
     pub diagnostics: Vec<HtmlDiagnostic>,
+    /// Present only once `testsweeper mutate` has run for this campaign,
+    /// mirroring `AnalysisArtifactV1::mutation_summary`. `None` (serialized
+    /// as JSON `null`) for every campaign that only ever ran `analyze`, so
+    /// `report.js` renders nothing extra and the report is unaffected.
+    pub mutation_summary: Option<HtmlMutationSummary>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HtmlMutationSummary {
+    pub generated: u64,
+    pub tested: u64,
+    pub dropped_by_budget: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -91,6 +103,13 @@ pub struct HtmlTestRow {
     pub dominated_by: Option<String>,
     pub stability: String,
     pub evidence: Vec<String>,
+    /// Mutation-kill quality as a 0-100 percentage, mirroring how
+    /// `HtmlFamilyCoverage::percent` is precomputed for display rather than
+    /// left as a raw fraction. `None` (JSON `null`) for every test on any
+    /// campaign that has never run `mutate` (or for a test `mutate` never
+    /// scored) -- same "additive, absent by default" shape as the
+    /// underlying `TestObservationV1::mutation_quality` it is derived from.
+    pub mutation_quality: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -258,6 +277,7 @@ impl HtmlReportData {
                         |samples| format!("unstable across {samples} samples"),
                     ),
                     evidence: evidence.get(&test.key).cloned().unwrap_or_default(),
+                    mutation_quality: test.mutation_quality.map(|quality| quality * 100.0),
                 })
                 .collect(),
             coverage: coverage_rows(artifact, &provider_counts),
@@ -272,7 +292,16 @@ impl HtmlReportData {
                     truncated: diagnostic.truncated,
                 })
                 .collect(),
+            mutation_summary: analysis.mutation_summary.map(html_mutation_summary),
         }
+    }
+}
+
+fn html_mutation_summary(summary: MutationSummaryV1) -> HtmlMutationSummary {
+    HtmlMutationSummary {
+        generated: summary.generated,
+        tested: summary.tested,
+        dropped_by_budget: summary.dropped_by_budget,
     }
 }
 

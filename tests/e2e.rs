@@ -107,15 +107,21 @@ fn run_includes_a_test_written_after_the_last_analyze() {
         "run must report new-test inclusion was active: {stderr}"
     );
 
-    // --known-only must NOT run the new test -- assert this doesn't error
-    // (there's nothing further to check via exit status alone since the
-    // new test would simply be absent from the filter, not failing).
-    Command::cargo_bin("testsweeper")
+    // --known-only must NOT run the new test. Exit status alone can't prove
+    // that (the injected test always passes, so `run` would succeed either
+    // way), so assert on the Disabled-arm message instead of the Active-arm
+    // one asserted above.
+    let output = Command::cargo_bin("testsweeper")
         .unwrap()
         .current_dir(&workspace)
         .args(["run", "p95", "--known-only", "--allow-stale"])
         .assert()
         .success();
+    let stderr = String::from_utf8(output.get_output().stderr.clone()).unwrap();
+    assert!(
+        stderr.contains("new-test inclusion disabled"),
+        "--known-only must report new-test inclusion was disabled: {stderr}"
+    );
 }
 
 fn copy_fixture_workspace(destination: &std::path::Path) {

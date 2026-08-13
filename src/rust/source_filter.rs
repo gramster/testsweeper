@@ -51,6 +51,11 @@ impl SourceSpan {
         (line, col) >= (self.start_line, self.start_col)
             && (line, col) <= (self.end_line, self.end_col)
     }
+
+    pub fn overlaps(&self, other: SourceSpan) -> bool {
+        (self.start_line, self.start_col) <= (other.end_line, other.end_col)
+            && (other.start_line, other.start_col) <= (self.end_line, self.end_col)
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -82,10 +87,7 @@ impl ExclusionIndex {
     }
 
     pub fn overlaps(&self, span: SourceSpan) -> bool {
-        self.spans.iter().any(|excluded| {
-            (span.start_line, span.start_col) <= (excluded.end_line, excluded.end_col)
-                && (excluded.start_line, excluded.start_col) <= (span.end_line, span.end_col)
-        })
+        self.spans.iter().any(|excluded| excluded.overlaps(span))
     }
 }
 
@@ -408,6 +410,26 @@ extern "C" {
         assert!(!index.contains(position_of(source, "fn trait_production")));
         assert!(index.contains(position_of(source, "fn foreign_test_helper")));
         assert!(!index.contains(position_of(source, "fn foreign_production")));
+    }
+
+    #[test]
+    fn overlapping_spans_report_overlap_regardless_of_order() {
+        let a = SourceSpan::new(10, 1, 15, 5);
+        let b = SourceSpan::new(12, 1, 20, 1);
+        let disjoint = SourceSpan::new(30, 1, 35, 1);
+
+        assert!(a.overlaps(b));
+        assert!(b.overlaps(a));
+        assert!(!a.overlaps(disjoint));
+        assert!(!disjoint.overlaps(a));
+    }
+
+    #[test]
+    fn touching_at_a_single_point_counts_as_overlap() {
+        let a = SourceSpan::new(1, 1, 5, 10);
+        let b = SourceSpan::new(5, 10, 8, 1);
+
+        assert!(a.overlaps(b));
     }
 
     fn position_of(source: &str, needle: &str) -> SourceSpan {

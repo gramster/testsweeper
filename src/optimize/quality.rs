@@ -60,7 +60,10 @@ fn span_from_display(display: &BTreeMap<String, String>) -> Option<(String, Sour
     let start_col = display.get("start_col")?.parse().ok()?;
     let end_line = display.get("end_line")?.parse().ok()?;
     let end_col = display.get("end_col")?.parse().ok()?;
-    Some((path, SourceSpan::new(start_line, start_col, end_line, end_col)))
+    Some((
+        path,
+        SourceSpan::new(start_line, start_col, end_line, end_col),
+    ))
 }
 
 /// Filters cargo-mutants' full mutant list down to just the mutants whose
@@ -121,7 +124,9 @@ mod tests {
     use crate::rust::{GeneratedMutant, SourceSpan};
     use crate::store::StoredSignalElement;
 
-    use super::{AmbiguousMiddle, ambiguous_middle, apply_budget, candidate_mutants, covered_spans};
+    use super::{
+        AmbiguousMiddle, ambiguous_middle, apply_budget, candidate_mutants, covered_spans,
+    };
 
     fn key(name: &str) -> TestKey {
         TestKey {
@@ -151,10 +156,10 @@ mod tests {
     #[test]
     fn mandatory_and_dominated_tests_are_excluded_overlapping_tests_are_included() {
         let tests = vec![
-            test("sole_provider", &[0, 1, 3]),   // mandatory: sole provider of region 0
-            test("overlap_a", &[1, 2]),         // ambiguous middle: regions 1,2 shared with other tests
-            test("overlap_b", &[2, 3]),         // ambiguous middle: regions 2,3 shared with other tests
-            test("strict_subset", &[2]),        // dominated: strict subset of both overlap_a and overlap_b
+            test("sole_provider", &[0, 1, 3]), // mandatory: sole provider of region 0
+            test("overlap_a", &[1, 2]), // ambiguous middle: regions 1,2 shared with other tests
+            test("overlap_b", &[2, 3]), // ambiguous middle: regions 2,3 shared with other tests
+            test("strict_subset", &[2]), // dominated: strict subset of both overlap_a and overlap_b
         ];
         let universe = BTreeMap::from([(SignalFamily::Regions, bitmap(&[0, 1, 2, 3]))]);
         let input = OptimizationInput { tests, universe };
@@ -218,7 +223,10 @@ mod tests {
 
         let spans = covered_spans(&bucket, &observations, &elements);
 
-        assert_eq!(spans, vec![("src/lib.rs".to_owned(), SourceSpan::new(10, 1, 12, 1))]);
+        assert_eq!(
+            spans,
+            vec![("src/lib.rs".to_owned(), SourceSpan::new(10, 1, 12, 1))]
+        );
     }
 
     #[test]
@@ -238,7 +246,9 @@ mod tests {
 
     #[test]
     fn budget_sampling_is_deterministic_for_the_same_campaign_id() {
-        let mutants: Vec<_> = (0..50).map(|i| mutant(&format!("m{i}"), "src/lib.rs", i, i)).collect();
+        let mutants: Vec<_> = (0..50)
+            .map(|i| mutant(&format!("m{i}"), "src/lib.rs", i, i))
+            .collect();
 
         let (first, dropped_first) = apply_budget(mutants.clone(), 10, "campaign-x");
         let (second, dropped_second) = apply_budget(mutants.clone(), 10, "campaign-x");

@@ -16,7 +16,9 @@ pub use exact::{
     ExactResult, OptimizationInput, OptimizationTest, SignalSet, build_exact, find_dominated,
     find_mandatory, unique_element_providers,
 };
-pub use quality::{AmbiguousMiddle, ambiguous_middle, apply_budget, candidate_mutants, covered_spans};
+pub use quality::{
+    AmbiguousMiddle, ambiguous_middle, apply_budget, candidate_mutants, covered_spans,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OptimizationResult {

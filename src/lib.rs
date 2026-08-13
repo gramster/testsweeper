@@ -84,6 +84,26 @@ fn run_with_signal_handler(
                     summary.pairs_not_discovered
                 );
             }
+            // A single non-compiling mutant is an ordinary, expected outcome
+            // of mutating arbitrary code. Every attempted mutant failing to
+            // build is a different signal: a systemic problem (a cargo
+            // argument `cargo build` doesn't accept, even though `cargo
+            // nextest run` does -- these run through different commands)
+            // that would otherwise look identical to ordinary unviable
+            // mutants, silently persisting an empty mutation summary with
+            // nothing to diagnose it by.
+            if summary.mutants_tested == 0
+                && summary.mutants_unviable > 0
+                && let Some(stderr) = &summary.first_build_failure_stderr
+            {
+                eprintln!(
+                    "warning: every attempted mutant ({}) failed to build; this usually \
+                     means a systemic problem rather than {} individually bad mutations \
+                     (e.g. a cargo argument that `cargo build` rejects). First build \
+                     failure:\n{stderr}",
+                    summary.mutants_unviable, summary.mutants_unviable
+                );
+            }
             Ok(())
         }
         Command::Report { campaign } => {

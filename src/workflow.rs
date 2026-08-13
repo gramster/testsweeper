@@ -850,6 +850,14 @@ pub struct MutateSummary {
     /// (mutant, test) pairs that could not be run because the test the
     /// campaign observed was not in this run's discovery catalog.
     pub pairs_not_discovered: usize,
+    /// stderr from the first mutant build that failed, if any. A single
+    /// non-compiling mutant is an ordinary, expected outcome of mutating
+    /// arbitrary code -- but every mutant sharing the same `cargo build`
+    /// invocation (the trailing cargo args passed through from the analyzed
+    /// campaign) means a systemic problem (e.g. a flag `cargo build` doesn't
+    /// accept, even though `cargo nextest run` does) looks identical to
+    /// ordinary unviable mutants unless this is surfaced.
+    pub first_build_failure_stderr: Option<String>,
     pub campaign_id: crate::model::CampaignId,
 }
 
@@ -928,6 +936,7 @@ pub fn run_mutate(
     let mut tested = 0usize;
     let mut unviable = 0usize;
     let mut not_discovered = 0usize;
+    let mut first_build_failure_stderr: Option<String> = None;
     if !pending.is_empty() {
         let cargo_args: Vec<String> = stored
             .metadata
@@ -1007,8 +1016,11 @@ pub fn run_mutate(
                 // and keep going instead of failing the whole run -- an
                 // unviable mutant is an ordinary, expected outcome of
                 // mutating arbitrary code, not an error.
-                Err(crate::rust::MutateRunError::BuildFailed { .. }) => {
+                Err(crate::rust::MutateRunError::BuildFailed { stderr, .. }) => {
                     unviable += 1;
+                    if first_build_failure_stderr.is_none() {
+                        first_build_failure_stderr = Some(stderr);
+                    }
                     continue;
                 }
                 Err(error) => return Err(error.into()),
@@ -1028,6 +1040,7 @@ pub fn run_mutate(
         mutants_dropped_by_budget: dropped_by_budget,
         mutants_unviable: unviable,
         pairs_not_discovered: not_discovered,
+        first_build_failure_stderr,
         campaign_id: id,
     })
 }
@@ -2523,6 +2536,7 @@ mod tests {
                 mutants_dropped_by_budget: 0,
                 mutants_unviable: 0,
                 pairs_not_discovered: 0,
+                first_build_failure_stderr: None,
                 campaign_id: campaign_id.clone(),
             }
         );
@@ -2939,6 +2953,14 @@ mod tests {
         assert_eq!(summary.mutants_unviable, 2);
         assert_eq!(summary.mutants_tested, 0);
         assert!(store.mutant_results(&campaign_id).unwrap().is_empty());
+        // Every attempted mutant failing to build is a systemic-problem
+        // signal (see the CLI's warning in src/lib.rs), not an ordinary
+        // per-mutant outcome -- the first failure's stderr must survive so
+        // it's actually diagnosable, not silently discarded.
+        assert_eq!(
+            summary.first_build_failure_stderr.as_deref(),
+            Some("error[E0308]: simulated build failure")
+        );
     }
 
     #[test]
@@ -3130,6 +3152,7 @@ mod tests {
         commands: Arc<Mutex<Vec<String>>>,
         killing_tests: Vec<String>,
         build_succeeds: bool,
+        build_failure_stderr: String,
         mutants_json: String,
         discover_nothing: bool,
     }
@@ -3140,6 +3163,7 @@ mod tests {
                 commands: Arc::default(),
                 killing_tests,
                 build_succeeds: true,
+                build_failure_stderr: "error[E0308]: simulated build failure".to_owned(),
                 mutants_json: MUTANTS_LIST_JSON.to_owned(),
                 discover_nothing: false,
             }
@@ -3150,17 +3174,22 @@ mod tests {
         fn run(&self, spec: &CommandSpec) -> Result<CommandOutput, ProcessError> {
             let command = spec.display();
             self.commands.lock().unwrap().push(command.clone());
-            let (status, stdout) = if command.starts_with("cargo mutants --list") {
-                (0, self.mutants_json.as_bytes().to_vec())
+            let (status, stdout, stderr) = if command.starts_with("cargo mutants --list") {
+                (0, self.mutants_json.as_bytes().to_vec(), Vec::new())
             } else if command.starts_with("cargo nextest list") {
                 let catalog = if self.discover_nothing {
                     EMPTY_NEXTEST_LIST_JSON
                 } else {
                     NEXTEST_LIST_JSON
                 };
-                (0, catalog.as_bytes().to_vec())
+                (0, catalog.as_bytes().to_vec(), Vec::new())
             } else if command.starts_with("cargo build") {
-                (i32::from(!self.build_succeeds), Vec::new())
+                let stderr = if self.build_succeeds {
+                    Vec::new()
+                } else {
+                    self.build_failure_stderr.as_bytes().to_vec()
+                };
+                (i32::from(!self.build_succeeds), Vec::new(), stderr)
             } else if command.starts_with("cargo nextest run") {
                 let killed = self
                     .killing_tests
@@ -3168,14 +3197,14 @@ mod tests {
                     .any(|name| command.contains(&format!(" {name} --exact")));
                 // 100 is nextest's "the run completed but tests failed" exit
                 // code -- the only status that means the mutant was killed.
-                (if killed { 100 } else { 0 }, Vec::new())
+                (if killed { 100 } else { 0 }, Vec::new(), Vec::new())
             } else {
-                (0, Vec::new())
+                (0, Vec::new(), Vec::new())
             };
             Ok(CommandOutput {
                 status,
                 stdout,
-                stderr: Vec::new(),
+                stderr,
                 stdout_truncated: false,
                 stderr_truncated: false,
             })

@@ -101,8 +101,16 @@ impl ScratchWorkspace {
                 == Some(identity)
         {
             // An interrupted previous run may have left a mutant applied.
-            existing.recover_if_dirty()?;
-            return Ok(existing);
+            // If recovery itself fails -- a genuine crash mid-diff can leave
+            // a patch that no longer reverses cleanly -- don't propagate
+            // that as a permanent dead end: every subsequent `mutate` on
+            // this workspace would hit the same error until an unrelated
+            // source edit happened to change the identity. Fall back to a
+            // fresh copy instead, exactly what an outright stale identity
+            // already does below.
+            if existing.recover_if_dirty().is_ok() {
+                return Ok(existing);
+            }
         }
         let prepared = Self::prepare(source_root, scratch_root)?;
         std::fs::write(prepared.identity_path(), identity)?;
@@ -417,6 +425,47 @@ mod tests {
             "a mutant left applied by an interrupted run must be reverted on reuse"
         );
         assert!(!reused.root.join(".testsweeper-mutate-applied").exists());
+    }
+
+    #[test]
+    fn prepare_or_reuse_falls_back_to_a_fresh_copy_when_recovery_itself_fails() {
+        // A genuine crash mid-diff (not just an ordinary interrupted run)
+        // can leave the marker pointing at a diff that no longer reverses
+        // cleanly against whatever ended up on disk. Without a fallback,
+        // every subsequent `mutate` on this workspace would hit the same
+        // recovery error forever, since the identity never changes on its
+        // own. Falling back to a fresh copy (exactly what a stale identity
+        // already triggers) turns a permanent dead end into a one-time cost.
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        std::fs::create_dir_all(source.path().join("src")).unwrap();
+        let original = "pub fn x() -> bool { true }\n";
+        std::fs::write(source.path().join("src/lib.rs"), original).unwrap();
+        let scratch_parent = tempfile::tempdir().unwrap();
+        let scratch_root = scratch_parent.path().join("scratch");
+        let first =
+            ScratchWorkspace::prepare_or_reuse(source.path(), &scratch_root, "campaign-a").unwrap();
+        let diff = "--- src/lib.rs\n+++ src/lib.rs\n@@ -1 +1 @@\n-pub fn x() -> bool { true }\n+pub fn x() -> bool { false }\n";
+        first.apply(diff).unwrap();
+        // Corrupt the file so the leftover diff matches neither its forward
+        // nor reverse pre-image -- both of revert()'s fallback paths fail,
+        // simulating a crash that left the scratch in a genuinely
+        // unrevertable state.
+        std::fs::write(
+            scratch_root.join("src/lib.rs"),
+            "pub fn x() -> bool { neither_original_nor_mutated() }\n",
+        )
+        .unwrap();
+
+        let recovered =
+            ScratchWorkspace::prepare_or_reuse(source.path(), &scratch_root, "campaign-a").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(recovered.root.join("src/lib.rs")).unwrap(),
+            original,
+            "an unrevertable scratch must be wiped and re-copied, not left corrupted"
+        );
+        assert!(!recovered.root.join(".testsweeper-mutate-applied").exists());
     }
 
     #[test]

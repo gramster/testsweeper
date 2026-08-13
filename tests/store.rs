@@ -143,6 +143,50 @@ fn mutant_results_resume_and_score_correctly() {
 }
 
 #[test]
+fn mutant_writes_make_their_campaign_the_latest() {
+    let temp = tempdir().unwrap();
+    let mut store = Store::open(temp.path().join("cache.sqlite")).unwrap();
+
+    let older = store
+        .begin_or_resume(&seed("sha256:older", "semantic-older"), RefreshMode::Reuse)
+        .unwrap();
+    let newer = store
+        .begin_or_resume(&seed("sha256:newer", "semantic-newer"), RefreshMode::Reuse)
+        .unwrap();
+    assert_eq!(store.latest_campaign_id().unwrap(), Some(newer.id.clone()));
+
+    let mutant = MutantRecord {
+        mutant_id: "src/lib.rs:2:5: replace foo -> bool with true".to_owned(),
+        file: "src/lib.rs".to_owned(),
+        span: testsweeper::rust::SourceSpan::new(2, 5, 4, 1),
+        genre: "FnValue".to_owned(),
+        diff: "--- a\n+++ b\n".to_owned(),
+    };
+    store.save_mutant(&older.id, &mutant).unwrap();
+
+    assert_eq!(
+        store.latest_campaign_id().unwrap(),
+        Some(older.id.clone()),
+        "saving a mutant on the older campaign must make it the latest again"
+    );
+
+    store
+        .save_mutant_result(
+            &older.id,
+            &mutant.mutant_id,
+            &test_key("crate::a"),
+            MutantOutcome::Killed,
+        )
+        .unwrap();
+
+    assert_eq!(
+        store.latest_campaign_id().unwrap(),
+        Some(older.id),
+        "saving a mutant result must also refresh the campaign's recency"
+    );
+}
+
+#[test]
 fn reopen_preserves_atomic_upserts_and_status_transitions() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("cache.sqlite");

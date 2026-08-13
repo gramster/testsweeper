@@ -51,7 +51,7 @@ pub fn parse_mutants_list(json: &[u8]) -> Result<Vec<GeneratedMutant>, MutantLis
         .into_iter()
         .map(|mutant| GeneratedMutant {
             mutant_id: mutant.name,
-            file: mutant.file,
+            file: mutant.file.replace('\\', "/"),
             span: SourceSpan::new(
                 mutant.span.start.line,
                 mutant.span.start.column,
@@ -110,6 +110,21 @@ mod tests {
     fn rejects_malformed_json() {
         let result = parse_mutants_list(b"not json");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn normalizes_windows_style_paths_to_forward_slashes() {
+        let json = br#"[{
+            "diff": "--- a\n+++ b\n",
+            "file": "src\\lib.rs",
+            "genre": "FnValue",
+            "name": "src\\lib.rs:2:5: replace foo -> bool with true",
+            "span": {"start": {"line": 2, "column": 5}, "end": {"line": 4, "column": 1}}
+        }]"#;
+
+        let mutants = parse_mutants_list(json).unwrap();
+
+        assert_eq!(mutants[0].file, "src/lib.rs");
     }
 
     #[test]

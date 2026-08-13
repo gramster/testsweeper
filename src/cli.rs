@@ -17,6 +17,8 @@ pub enum Command {
     Doctor {
         #[arg(long)]
         branch: bool,
+        #[arg(long)]
+        mutants: bool,
     },
     Analyze {
         #[arg(long, default_value = "Cargo.toml")]

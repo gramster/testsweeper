@@ -30,8 +30,8 @@ fn run_with_signal_handler(
     install_signal_handler: impl FnOnce(Arc<AtomicBool>) -> Result<(), AppError>,
 ) -> Result<(), AppError> {
     match cli.command {
-        Command::Doctor { branch } => {
-            let report = doctor(&SystemRunner, DoctorOptions { branch })?;
+        Command::Doctor { branch, mutants } => {
+            let report = doctor(&SystemRunner, DoctorOptions { branch, mutants })?;
             println!("{}", report.render());
             Ok(())
         }

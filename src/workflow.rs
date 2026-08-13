@@ -468,6 +468,8 @@ impl AnalyzeRequest {
                 nextest_version: "nextest 1.0".to_owned(),
                 llvm_cov_version: "llvm-cov 1.0".to_owned(),
                 branch_requested: false,
+                cargo_mutants_version: String::new(),
+                mutants_requested: false,
             }),
             injected_catalog: Some(TestCatalog {
                 tests: vec![
@@ -517,6 +519,7 @@ impl AnalyzeRequest {
     fn doctor_options(&self) -> DoctorOptions {
         DoctorOptions {
             branch: self.branch,
+            mutants: false,
         }
     }
 

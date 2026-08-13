@@ -766,10 +766,13 @@ pub enum NewTestInclusion {
     /// tests observed" from "old manifest" -- both fall back identically,
     /// which is the safe direction.
     ManifestPredatesFeature,
-    /// `--known-only` was passed, or the manifest carries an explicit raw
-    /// `filterset` override (which always wins verbatim regardless of this
-    /// feature).
+    /// `--known-only` was passed explicitly.
     Disabled,
+    /// The manifest carries an explicit raw `filterset` override, which
+    /// always wins verbatim regardless of `--known-only`. Not reachable via
+    /// any manifest testsweeper itself writes today, but a hand-authored or
+    /// externally-generated manifest could set it.
+    FiltersetOverride,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -806,7 +809,9 @@ pub fn run_portfolio(
     } else if !request.allow_stale {
         return Err(WorkflowError::UnverifiablePortfolio);
     }
-    let new_test_inclusion = if manifest.filterset.is_some() || request.known_only {
+    let new_test_inclusion = if manifest.filterset.is_some() {
+        NewTestInclusion::FiltersetOverride
+    } else if request.known_only {
         NewTestInclusion::Disabled
     } else if manifest.all_observed_tests.is_empty() {
         NewTestInclusion::ManifestPredatesFeature
@@ -825,7 +830,15 @@ pub fn run_portfolio(
                 .unwrap_or_else(|| request.cargo_args.as_slice()),
             &config,
         ),
-    )?;
+    )
+    .map_err(|err| match err {
+        WorkflowError::PortfolioFailed { command, status } => WorkflowError::PortfolioRunFailed {
+            command,
+            status,
+            new_test_inclusion,
+        },
+        other => other,
+    })?;
     result.new_test_inclusion = new_test_inclusion;
     Ok(result)
 }
@@ -1366,6 +1379,12 @@ pub enum WorkflowError {
     MutateRun(#[from] crate::rust::MutateRunError),
     #[error("portfolio command `{command}` exited with status {status}")]
     PortfolioFailed { command: String, status: i32 },
+    #[error("portfolio command `{command}` exited with status {status}")]
+    PortfolioRunFailed {
+        command: String,
+        status: i32,
+        new_test_inclusion: NewTestInclusion,
+    },
 }
 
 impl WorkflowError {

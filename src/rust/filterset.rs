@@ -21,6 +21,15 @@ pub fn portfolio_filterset(keys: &[TestKey]) -> String {
 /// campaign's last `analyze` runs alongside the portfolio automatically.
 /// Nextest evaluates the `not (...)` clause against whatever it discovers
 /// live, so this needs no discovery pass of its own.
+///
+/// A default-`#[ignore]`d test is technically present in the `not (...)`
+/// clause: `all_observed_tests` is built from analyze's discovery, which
+/// drops ignored tests, so an ignored test is absent from `all_observed`
+/// and therefore filterset-matches as "new". This is safe: nextest applies
+/// ignore-status filtering as a layer independent of (in addition to)
+/// filterset matching, so a filterset match alone never overrides
+/// `#[ignore]` without an explicit `--run-ignored` flag. The test still
+/// doesn't actually run.
 pub fn run_filterset(selected: &[TestKey], all_observed: &[TestKey]) -> String {
     if all_observed.is_empty() {
         return portfolio_filterset(selected);

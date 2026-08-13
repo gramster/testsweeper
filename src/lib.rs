@@ -123,21 +123,30 @@ fn run_with_signal_handler(
             known_only,
         } => {
             let request = RunPortfolioRequest::from_cli(portfolio, allow_stale, known_only)?;
-            let result = run_portfolio(&SystemRunner, request)?;
-            match result.new_test_inclusion {
-                NewTestInclusion::Active => {
-                    eprintln!("run: including tests new since last analyze");
+            let result = run_portfolio(&SystemRunner, request);
+            match &result {
+                Ok(r) => eprintln!("{}", new_test_inclusion_message(r.new_test_inclusion)),
+                Err(workflow::WorkflowError::PortfolioRunFailed {
+                    new_test_inclusion, ..
+                }) => {
+                    eprintln!("{}", new_test_inclusion_message(*new_test_inclusion));
                 }
-                NewTestInclusion::ManifestPredatesFeature => {
-                    eprintln!(
-                        "run: manifest predates new-test inclusion; re-run analyze to enable"
-                    );
-                }
-                NewTestInclusion::Disabled => {
-                    eprintln!("run: new-test inclusion disabled (--known-only)");
-                }
+                Err(_) => {}
             }
-            Ok(())
+            result.map(|_| ()).map_err(Into::into)
+        }
+    }
+}
+
+fn new_test_inclusion_message(inclusion: NewTestInclusion) -> &'static str {
+    match inclusion {
+        NewTestInclusion::Active => "run: including tests new since last analyze",
+        NewTestInclusion::ManifestPredatesFeature => {
+            "run: manifest predates new-test inclusion; re-run analyze to enable"
+        }
+        NewTestInclusion::Disabled => "run: new-test inclusion disabled (--known-only)",
+        NewTestInclusion::FiltersetOverride => {
+            "run: new-test inclusion disabled (manifest pins an explicit filterset)"
         }
     }
 }
@@ -222,6 +231,38 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn new_test_inclusion_message_active() {
+        assert_eq!(
+            new_test_inclusion_message(NewTestInclusion::Active),
+            "run: including tests new since last analyze"
+        );
+    }
+
+    #[test]
+    fn new_test_inclusion_message_manifest_predates_feature() {
+        assert_eq!(
+            new_test_inclusion_message(NewTestInclusion::ManifestPredatesFeature),
+            "run: manifest predates new-test inclusion; re-run analyze to enable"
+        );
+    }
+
+    #[test]
+    fn new_test_inclusion_message_disabled() {
+        assert_eq!(
+            new_test_inclusion_message(NewTestInclusion::Disabled),
+            "run: new-test inclusion disabled (--known-only)"
+        );
+    }
+
+    #[test]
+    fn new_test_inclusion_message_filterset_override() {
+        assert_eq!(
+            new_test_inclusion_message(NewTestInclusion::FiltersetOverride),
+            "run: new-test inclusion disabled (manifest pins an explicit filterset)"
         );
     }
 }

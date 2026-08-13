@@ -29,15 +29,18 @@ impl ScratchWorkspace {
         }
         // scratch_root's name is a predictable hash of the workspace path
         // (see mutate_scratch_root), and it lives under a shared, often
-        // world-writable temp directory. `remove_dir_all` + `create_dir_all`
-        // + restrictive permissions closes the window where another local
-        // user could pre-create or swap in a directory here between checks:
-        // whatever existed at this path is discarded unconditionally before
-        // the copy, and what's left is owned solely by this process.
+        // world-writable temp directory. Between the `remove_dir_all` below
+        // and creating a fresh directory, the path briefly names nothing --
+        // a window in which another local user could `mkdir` it first.
+        // `create_dir` (not `create_dir_all`) is used deliberately: unlike
+        // `create_dir_all`, which silently succeeds if something is already
+        // there, a plain `create_dir` is a single atomic `mkdir` that fails
+        // with `AlreadyExists` if it loses that race, so a planted directory
+        // is never silently adopted as this process's own.
         if scratch_root.exists() {
             std::fs::remove_dir_all(scratch_root)?;
         }
-        std::fs::create_dir_all(scratch_root)?;
+        std::fs::create_dir(scratch_root)?;
         restrict_to_owner(scratch_root)?;
         copy_tree(source_root, scratch_root)?;
         Ok(Self {

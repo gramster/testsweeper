@@ -1043,6 +1043,7 @@ fn optimization_input(
             key: observation.key.clone(),
             cost_ms: timing.median_ms.max(1),
             stability_samples: timing.samples,
+            mutation_quality: None,
             signals: observation.compressed_signals(),
         });
     }

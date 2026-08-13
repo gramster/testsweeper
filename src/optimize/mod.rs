@@ -212,9 +212,87 @@ fn find_test<'a>(input: &'a OptimizationInput, key: &TestKey) -> &'a Optimizatio
         .expect("selected key must exist in optimizer input")
 }
 
-fn preferred_test_order(left: &OptimizationTest, right: &OptimizationTest) -> std::cmp::Ordering {
+pub fn preferred_test_order(
+    left: &OptimizationTest,
+    right: &OptimizationTest,
+) -> std::cmp::Ordering {
     left.cost_ms
         .cmp(&right.cost_ms)
+        .then_with(|| {
+            right
+                .mutation_quality
+                .partial_cmp(&left.mutation_quality)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
         .then_with(|| right.stability_samples.cmp(&left.stability_samples))
         .then_with(|| left.key.cmp(&right.key))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cmp::Ordering;
+    use std::collections::BTreeMap;
+
+    use super::{OptimizationTest, preferred_test_order};
+    use crate::model::{BuildPlatform, TestKey};
+
+    fn key(name: &str) -> TestKey {
+        TestKey {
+            package_id: "pkg".to_owned(),
+            target_kind: "lib".to_owned(),
+            target_name: "suite".to_owned(),
+            binary_id: "suite".to_owned(),
+            name: name.to_owned(),
+            build_platform: BuildPlatform::Host,
+        }
+    }
+
+    fn test_with_quality(
+        name: &str,
+        cost_ms: u64,
+        mutation_quality: Option<f64>,
+    ) -> OptimizationTest {
+        OptimizationTest {
+            key: key(name),
+            cost_ms,
+            stability_samples: 0,
+            mutation_quality,
+            signals: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn equal_cost_prefers_higher_mutation_quality() {
+        let weak = test_with_quality("weak", 10, Some(0.2));
+        let strong = test_with_quality("strong", 10, Some(0.8));
+
+        assert_eq!(preferred_test_order(&strong, &weak), Ordering::Less);
+        assert_eq!(preferred_test_order(&weak, &strong), Ordering::Greater);
+    }
+
+    #[test]
+    fn cost_still_wins_over_mutation_quality() {
+        let cheap_weak = test_with_quality("cheap", 5, Some(0.1));
+        let expensive_strong = test_with_quality("expensive", 50, Some(0.9));
+
+        assert_eq!(
+            preferred_test_order(&cheap_weak, &expensive_strong),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn unscored_test_falls_back_to_existing_tie_break() {
+        let scored = test_with_quality("scored", 10, Some(0.5));
+        let mut unscored = test_with_quality("unscored", 10, None);
+        unscored.stability_samples = 0;
+        let mut scored_matching_stability = scored.clone();
+        scored_matching_stability.stability_samples = 0;
+
+        // An unscored test never beats a scored one at equal cost.
+        assert_eq!(
+            preferred_test_order(&scored_matching_stability, &unscored),
+            Ordering::Less
+        );
+    }
 }

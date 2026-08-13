@@ -10,15 +10,20 @@ use super::OptimizeError;
 
 pub type SignalSet = BTreeMap<SignalFamily, RoaringBitmap>;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OptimizationTest {
     pub key: TestKey,
     pub cost_ms: u64,
     pub stability_samples: u32,
+    /// Mutation-kill quality (kills / applicable mutants) from a prior
+    /// `mutate` run, if one has been run for this campaign. `None` means
+    /// no mutation data exists; such tests fall through to the existing
+    /// stability/key tie-break unchanged.
+    pub mutation_quality: Option<f64>,
     pub signals: SignalSet,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OptimizationInput {
     pub tests: Vec<OptimizationTest>,
     pub universe: SignalSet,
@@ -137,7 +142,7 @@ fn find_dominated_equal_shape(input: &OptimizationInput) -> BTreeMap<TestKey, Te
                 .map(|other_index| &input.tests[other_index])
                 .filter(|other| other.key != candidate.key)
                 .filter(|other| dominates(other, candidate, input))
-                .min_by(|left, right| preferred_test_order(left, right));
+                .min_by(|left, right| crate::optimize::preferred_test_order(left, right));
             if let Some(dominator) = dominator {
                 dominated.insert(candidate.key.clone(), dominator.key.clone());
             }
@@ -169,7 +174,7 @@ fn find_dominated_general(input: &OptimizationInput) -> BTreeMap<TestKey, TestKe
             .iter()
             .filter(|other| other.key != candidate.key)
             .filter(|other| dominates(other, candidate, input))
-            .min_by(|left, right| preferred_test_order(left, right));
+            .min_by(|left, right| crate::optimize::preferred_test_order(left, right));
 
         if let Some(dominator) = dominator {
             dominated.insert(candidate.key.clone(), dominator.key.clone());
@@ -322,7 +327,7 @@ impl Ord for ScoredTest {
 fn preference_ranks(input: &OptimizationInput) -> Vec<usize> {
     let mut preferred = (0..input.tests.len()).collect::<Vec<_>>();
     preferred.sort_by(|left, right| {
-        preferred_test_order(&input.tests[*left], &input.tests[*right])
+        crate::optimize::preferred_test_order(&input.tests[*left], &input.tests[*right])
             .then_with(|| right.cmp(left))
     });
     let mut ranks = vec![0; input.tests.len()];
@@ -393,7 +398,7 @@ fn dominates(left: &OptimizationTest, right: &OptimizationTest, input: &Optimiza
         || left.cost_ms < right.cost_ms
         || (left.cost_ms == right.cost_ms
             && left.signals == right.signals
-            && preferred_test_order(left, right) == Ordering::Less)
+            && crate::optimize::preferred_test_order(left, right) == Ordering::Less)
 }
 
 fn reverse_delete(
@@ -504,13 +509,6 @@ fn active_families(input: &OptimizationInput) -> Vec<SignalFamily> {
 
 fn active_families_from(universe: &SignalSet) -> Vec<SignalFamily> {
     universe.keys().copied().collect()
-}
-
-fn preferred_test_order(left: &OptimizationTest, right: &OptimizationTest) -> Ordering {
-    left.cost_ms
-        .cmp(&right.cost_ms)
-        .then_with(|| right.stability_samples.cmp(&left.stability_samples))
-        .then_with(|| left.key.cmp(&right.key))
 }
 
 #[cfg(test)]
@@ -688,7 +686,7 @@ mod tests {
                 .max_by(|(left, left_score), (right, right_score)| {
                     left_score
                         .total_cmp(right_score)
-                        .then_with(|| preferred_test_order(right, left))
+                        .then_with(|| crate::optimize::preferred_test_order(right, left))
                 })
                 .map(|(test, _)| test)
                 .ok_or(OptimizeError::IncompleteCoverage)?;
@@ -759,6 +757,7 @@ mod tests {
                     key: key(&format!("test-{index}")),
                     cost_ms: row.cost_ms,
                     stability_samples: row.stability_samples,
+                    mutation_quality: None,
                     signals,
                 }
             })
@@ -780,6 +779,7 @@ mod tests {
             key: key(name),
             cost_ms,
             stability_samples,
+            mutation_quality: None,
             signals: BTreeMap::from([(SignalFamily::Regions, bitmap(regions))]),
         }
     }

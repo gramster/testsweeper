@@ -74,6 +74,7 @@ fn deterministic_sparse_input(
                 },
                 cost_ms: 1 + mix(seed ^ (index as u64).rotate_left(17)) % 100,
                 stability_samples: 3,
+                mutation_quality: None,
                 signals: BTreeMap::from([(SignalFamily::Regions, regions)]),
             }
         })

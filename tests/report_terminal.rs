@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 
 use tempfile::tempdir;
 use testsweeper::artifact::{
-    AnalysisArtifactV1, ArtifactEnvelope, CampaignPhaseV1, CampaignStatusV1, CampaignV1, OutcomeV1,
-    ParetoPointV1, PortfolioNameV1, PortfolioV1, SignalFamilyV1, TestObservationV1,
+    AnalysisArtifactV1, ArtifactEnvelope, CampaignPhaseV1, CampaignStatusV1, CampaignV1,
+    MutationSummaryV1, OutcomeV1, ParetoPointV1, PortfolioNameV1, PortfolioV1, SignalFamilyV1,
+    TestObservationV1,
 };
 use testsweeper::model::BuildPlatform;
 use testsweeper::report::{render_terminal, write_portfolio_manifests};
@@ -50,6 +51,40 @@ fn summary_states_recommendations_are_evidence_bound_not_deletion_instructions()
 
     assert!(text.contains("Recommendations are evidence-bound campaign candidates"));
     assert!(text.contains("not test deletion instructions"));
+}
+
+#[test]
+fn mutation_quality_appears_when_present_and_is_silent_when_absent() {
+    let mut with_quality = complete_fixture();
+    with_quality.analysis.tests[0].mutation_quality = Some(0.75);
+    with_quality.analysis.mutation_summary = Some(MutationSummaryV1 {
+        generated: 12,
+        tested: 10,
+        dropped_by_budget: 2,
+    });
+
+    let text = render_terminal(&with_quality, false).unwrap();
+
+    assert!(text.contains("mutation") || text.contains("quality"));
+    assert!(text.contains("test_000"));
+    assert!(text.contains("75.00%"));
+    assert!(
+        text.contains("12 mutants generated"),
+        "expected the generated count to appear"
+    );
+    assert!(
+        text.contains("10 tested"),
+        "expected the tested count to appear"
+    );
+    assert!(
+        text.contains("2 dropped by budget"),
+        "expected the dropped-by-budget count to appear"
+    );
+
+    let without_quality = complete_fixture();
+    let text = render_terminal(&without_quality, false).unwrap();
+
+    assert!(!text.contains("mutation") && !text.contains("quality"));
 }
 
 #[test]
@@ -114,6 +149,7 @@ fn fixture(status: CampaignStatusV1, exact_verified: bool) -> ArtifactEnvelope {
                 duration_ms: 10,
                 instrumented_duration_ms: Some(15),
                 signals: BTreeMap::new(),
+                mutation_quality: None,
             })
             .collect(),
         signal_elements: Vec::new(),
@@ -137,6 +173,7 @@ fn fixture(status: CampaignStatusV1, exact_verified: bool) -> ArtifactEnvelope {
             observed_wall_time_ms: 2_250,
         }),
         diagnostics: Vec::new(),
+        mutation_summary: None,
     })
 }
 

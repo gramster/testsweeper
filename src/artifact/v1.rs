@@ -361,13 +361,25 @@ impl BitmapV1 {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+// `Eq` is deliberately not derived here (unlike most other artifact V1
+// types): `mutation_quality` is an `Option<f64>`, and `f64` has no `Eq`
+// impl. `optimize::exact::OptimizationTest` -- this codebase's other struct
+// carrying a `mutation_quality: Option<f64>` field -- follows the same
+// PartialEq-only precedent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TestObservationV1 {
     pub key: TestKeyV1,
     pub outcome: OutcomeV1,
     pub duration_ms: u64,
     pub instrumented_duration_ms: Option<u64>,
     pub signals: BTreeMap<SignalFamilyV1, BitmapV1>,
+    /// Mutation-kill quality (kills / applicable mutants) from a prior
+    /// `mutate` run, if one has been run for this campaign. `None` for
+    /// every test on any campaign that has never run `mutate` (or for a
+    /// test `mutate` never scored), so old stored artifacts without this
+    /// field deserialize with it absent, exactly like this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation_quality: Option<f64>,
 }
 
 impl TestObservationV1 {
@@ -405,6 +417,12 @@ impl TryFrom<&TestObservation> for TestObservationV1 {
                 .iter()
                 .map(|(family, bitmap)| Ok(((*family).into(), BitmapV1::from_bitmap(bitmap)?)))
                 .collect::<Result<_, ArtifactError>>()?,
+            // The model-level `TestObservation` carries no mutation data
+            // (that only exists post-hoc, from a `mutate` run); callers that
+            // have quality scores patch this field in afterward, the same
+            // way `AnalysisArtifactV1::baseline_wall_time_ms` is patched in
+            // after `try_from_models` rather than threaded through it.
+            mutation_quality: None,
         })
     }
 }
@@ -512,7 +530,20 @@ pub struct DiagnosticV1 {
     pub truncated: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// Campaign-level `mutate` counters, set once a `mutate` run has scored the
+/// campaign. Mirrors `workflow::MutateSummary`'s field names, minus the
+/// counters (`mutants_unviable`, `pairs_not_discovered`, `campaign_id`) that
+/// are process-run diagnostics rather than durable campaign state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MutationSummaryV1 {
+    pub generated: u64,
+    pub tested: u64,
+    pub dropped_by_budget: u64,
+}
+
+// `Eq` is deliberately not derived here (see `TestObservationV1`'s comment):
+// `tests: Vec<TestObservationV1>` now carries an `Option<f64>`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AnalysisArtifactV1 {
     pub campaign: CampaignV1,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -523,6 +554,13 @@ pub struct AnalysisArtifactV1 {
     pub pareto: Vec<ParetoPointV1>,
     pub validation: Option<ValidationV1>,
     pub diagnostics: Vec<DiagnosticV1>,
+    /// Present only once `testsweeper mutate` has run for this campaign.
+    /// Absent (and, per-test, `TestObservationV1.mutation_quality` also
+    /// `None` for every test) on every campaign that only ever ran
+    /// `analyze` -- old stored artifacts have no such field at all, and
+    /// `#[serde(default)]` reads that back as `None` rather than failing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation_summary: Option<MutationSummaryV1>,
 }
 
 impl AnalysisArtifactV1 {
@@ -547,6 +585,7 @@ impl AnalysisArtifactV1 {
             pareto: pareto.iter().map(ParetoPointV1::from).collect(),
             validation,
             diagnostics,
+            mutation_summary: None,
         })
     }
 }

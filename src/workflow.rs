@@ -1005,7 +1005,7 @@ pub fn run_mutate(
         }
     }
 
-    persist_mutation_scored_artifact(store, &id, input)?;
+    persist_mutation_scored_artifact(store, &id, input, mutants.len(), tested, dropped_by_budget)?;
 
     Ok(MutateSummary {
         mutants_generated: mutants.len(),
@@ -1093,6 +1093,9 @@ fn persist_mutation_scored_artifact(
     store: &mut Store,
     id: &crate::model::CampaignId,
     input: OptimizationInput,
+    mutants_generated: usize,
+    mutants_tested: usize,
+    mutants_dropped_by_budget: usize,
 ) -> Result<(), WorkflowError> {
     let results = store.mutant_results(id)?;
     let scores = crate::optimize::quality_scores(&results);
@@ -1176,6 +1179,21 @@ fn persist_mutation_scored_artifact(
     analysis.baseline_wall_time_ms = metadata
         .get("baseline_wall_time_ms")
         .and_then(Value::as_u64);
+    // Per-test scores, the same way `baseline_wall_time_ms` above is patched
+    // in after `try_from_models` rather than threaded through it: the
+    // model-level `TestObservation` this artifact's `tests` are built from
+    // carries no mutation data, so it is filled in here from the `scores`
+    // map computed at the top of this function.
+    for test in &mut analysis.tests {
+        test.mutation_quality = scores
+            .get(&crate::model::TestKey::from(test.key.clone()))
+            .copied();
+    }
+    analysis.mutation_summary = Some(crate::artifact::MutationSummaryV1 {
+        generated: mutants_generated as u64,
+        tested: mutants_tested as u64,
+        dropped_by_budget: mutants_dropped_by_budget as u64,
+    });
     let envelope = ArtifactEnvelope::v1(analysis);
 
     // Same ordering rule as `persist_artifact`: the database records the
@@ -2545,6 +2563,25 @@ mod tests {
         let (envelope, fingerprint_inputs) = load_report_state(&stored.metadata).unwrap().unwrap();
         assert!(envelope.analysis.validation.unwrap().verified);
         assert!(fingerprint_inputs.is_some());
+
+        // The persisted artifact carries the per-test kill rates and
+        // campaign-level counters the terminal/HTML reports read.
+        assert_eq!(
+            artifact.analysis.mutation_summary,
+            Some(crate::artifact::MutationSummaryV1 {
+                generated: 2,
+                tested: 2,
+                dropped_by_budget: 0,
+            })
+        );
+        let quality_by_name: BTreeMap<String, Option<f64>> = artifact
+            .analysis
+            .tests
+            .iter()
+            .map(|test| (test.key.name.clone(), test.mutation_quality))
+            .collect();
+        assert_eq!(quality_by_name["covers_shared"], Some(1.0));
+        assert_eq!(quality_by_name["covers_unique"], Some(0.0));
     }
 
     #[test]

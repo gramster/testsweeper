@@ -1,0 +1,71 @@
+{
+  "rust-build-meta": {
+    "target-directory": "/tmp/target",
+    "base-output-directories": [
+      "debug"
+    ],
+    "non-test-binaries": {},
+    "build-script-out-dirs": {},
+    "linked-paths": [],
+    "target-platforms": [],
+    "target-platform": null
+  },
+  "test-count": 4,
+  "rust-suites": {
+    "crate": {
+      "package-name": "crate",
+      "binary-id": "crate",
+      "binary-name": "crate",
+      "package-id": "path+file:///tmp/crate#crate@0.1.0",
+      "kind": "lib",
+      "binary-path": "/tmp/target/debug/deps/crate-lib",
+      "build-platform": "target",
+      "cwd": "/tmp/crate",
+      "status": "listed",
+      "testcases": {
+        "same_name": {
+          "kind": "test",
+          "ignored": false,
+          "filter-match": {
+            "status": "matches"
+          }
+        },
+        "lib_only": {
+          "kind": "test",
+          "ignored": false,
+          "filter-match": {
+            "status": "matches"
+          }
+        },
+        "ignored_case": {
+          "kind": "test",
+          "ignored": true,
+          "filter-match": {
+            "status": "mismatch",
+            "reason": "ignored"
+          }
+        }
+      }
+    },
+    "crate::integration": {
+      "package-name": "crate",
+      "binary-id": "crate::integration",
+      "binary-name": "integration",
+      "package-id": "path+file:///tmp/crate#crate@0.1.0",
+      "kind": "test",
+      "binary-path": "/tmp/target/debug/deps/integration",
+      "build-platform": "target",
+      "cwd": "/tmp/crate",
+      "status": "listed",
+      "testcases": {
+        "same_name": {
+          "kind": "test",
+          "ignored": false,
+          "filter-match": {
+            "status": "matches"
+          }
+        }
+      }
+    }
+  }
+}

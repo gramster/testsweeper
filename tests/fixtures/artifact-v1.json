@@ -1,0 +1,293 @@
+{
+  "schema_major": 1,
+  "schema_minor": 0,
+  "analysis": {
+    "campaign": {
+      "id": "campaign-001",
+      "fingerprint": "fingerprint-001",
+      "phase": "render",
+      "status": "complete"
+    },
+    "baseline_wall_time_ms": 36,
+    "tests": [
+      {
+        "key": {
+          "package_id": "pkg:crate-a",
+          "target_kind": "lib",
+          "target_name": "crate-a",
+          "binary_id": "crate-a-bin",
+          "name": "alpha",
+          "build_platform": "host"
+        },
+        "outcome": "passed",
+        "duration_ms": 12,
+        "instrumented_duration_ms": 20,
+        "signals": {
+          "regions": {
+            "encoding": "roaring-base64",
+            "data": "OjAAAAEAAAAAAAIAEAAAAAEAAgADAA=="
+          },
+          "branches": {
+            "encoding": "roaring-base64",
+            "data": "OjAAAAEAAAAAAAEAEAAAAAoACwA="
+          }
+        }
+      },
+      {
+        "key": {
+          "package_id": "pkg:crate-a",
+          "target_kind": "lib",
+          "target_name": "crate-a",
+          "binary_id": "crate-a-bin",
+          "name": "beta",
+          "build_platform": "host"
+        },
+        "outcome": "passed",
+        "duration_ms": 18,
+        "instrumented_duration_ms": 28,
+        "signals": {
+          "regions": {
+            "encoding": "roaring-base64",
+            "data": "OjAAAAEAAAAAAAEAEAAAAAMABAA="
+          },
+          "branches": {
+            "encoding": "roaring-base64",
+            "data": "OjAAAAEAAAAAAAEAEAAAAAsADAA="
+          }
+        }
+      }
+    ],
+    "signal_elements": [
+      {
+        "family": "branches",
+        "element_id": 10,
+        "canonical_key": "src/lib.rs:40:1=>true",
+        "display": {
+          "label": "branch a"
+        }
+      },
+      {
+        "family": "branches",
+        "element_id": 11,
+        "canonical_key": "src/lib.rs:40:1=>false",
+        "display": {
+          "label": "branch b"
+        }
+      },
+      {
+        "family": "regions",
+        "element_id": 1,
+        "canonical_key": "src/lib.rs:10:1-10:8",
+        "display": {
+          "label": "region a"
+        }
+      },
+      {
+        "family": "regions",
+        "element_id": 2,
+        "canonical_key": "src/lib.rs:12:1-12:8",
+        "display": {
+          "label": "region b"
+        }
+      },
+      {
+        "family": "regions",
+        "element_id": 3,
+        "canonical_key": "src/lib.rs:14:1-14:8",
+        "display": {
+          "label": "region c"
+        }
+      },
+      {
+        "family": "regions",
+        "element_id": 4,
+        "canonical_key": "src/lib.rs:16:1-16:8",
+        "display": {
+          "label": "region d"
+        }
+      }
+    ],
+    "portfolios": [
+      {
+        "name": "exact",
+        "selected": [
+          {
+            "package_id": "pkg:crate-a",
+            "target_kind": "lib",
+            "target_name": "crate-a",
+            "binary_id": "crate-a-bin",
+            "name": "alpha",
+            "build_platform": "host"
+          },
+          {
+            "package_id": "pkg:crate-a",
+            "target_kind": "lib",
+            "target_name": "crate-a",
+            "binary_id": "crate-a-bin",
+            "name": "beta",
+            "build_platform": "host"
+          }
+        ],
+        "estimated_work_ms": 30,
+        "covered": {
+          "regions": 4,
+          "branches": 3
+        },
+        "observable": {
+          "regions": 4,
+          "branches": 3
+        },
+        "verified": true,
+        "evidence": [
+          {
+            "key": {
+              "package_id": "pkg:crate-a",
+              "target_kind": "lib",
+              "target_name": "crate-a",
+              "binary_id": "crate-a-bin",
+              "name": "alpha",
+              "build_platform": "host"
+            },
+            "evidence": {
+              "kind": "mandatory",
+              "family": "regions",
+              "element_count": 2
+            }
+          },
+          {
+            "key": {
+              "package_id": "pkg:crate-a",
+              "target_kind": "lib",
+              "target_name": "crate-a",
+              "binary_id": "crate-a-bin",
+              "name": "beta",
+              "build_platform": "host"
+            },
+            "evidence": {
+              "kind": "marginal",
+              "new_elements": {
+                "regions": 1,
+                "branches": 1
+              },
+              "cost_ms": 18
+            }
+          }
+        ]
+      },
+      {
+        "name": "p95",
+        "selected": [
+          {
+            "package_id": "pkg:crate-a",
+            "target_kind": "lib",
+            "target_name": "crate-a",
+            "binary_id": "crate-a-bin",
+            "name": "alpha",
+            "build_platform": "host"
+          }
+        ],
+        "estimated_work_ms": 12,
+        "covered": {
+          "regions": 3,
+          "branches": 2
+        },
+        "observable": {
+          "regions": 4,
+          "branches": 3
+        },
+        "verified": false,
+        "evidence": [
+          {
+            "key": {
+              "package_id": "pkg:crate-a",
+              "target_kind": "lib",
+              "target_name": "crate-a",
+              "binary_id": "crate-a-bin",
+              "name": "beta",
+              "build_platform": "host"
+            },
+            "evidence": {
+              "kind": "dominated",
+              "by": {
+                "package_id": "pkg:crate-a",
+                "target_kind": "lib",
+                "target_name": "crate-a",
+                "binary_id": "crate-a-bin",
+                "name": "alpha",
+                "build_platform": "host"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "pareto": [
+      {
+        "selected": [
+          {
+            "package_id": "pkg:crate-a",
+            "target_kind": "lib",
+            "target_name": "crate-a",
+            "binary_id": "crate-a-bin",
+            "name": "alpha",
+            "build_platform": "host"
+          },
+          {
+            "package_id": "pkg:crate-a",
+            "target_kind": "lib",
+            "target_name": "crate-a",
+            "binary_id": "crate-a-bin",
+            "name": "beta",
+            "build_platform": "host"
+          }
+        ],
+        "estimated_work_ms": 30,
+        "covered": {
+          "regions": 4,
+          "branches": 3
+        },
+        "observable": {
+          "regions": 4,
+          "branches": 3
+        }
+      }
+    ],
+    "validation": {
+      "verified": true,
+      "expected": {
+        "regions": 4,
+        "branches": 3
+      },
+      "missing": {
+        "regions": {
+          "encoding": "roaring-base64",
+          "data": "OjAAAAAAAAA="
+        },
+        "branches": {
+          "encoding": "roaring-base64",
+          "data": "OjAAAAAAAAA="
+        }
+      },
+      "unexpected": {
+        "regions": {
+          "encoding": "roaring-base64",
+          "data": "OjAAAAAAAAA="
+        },
+        "branches": {
+          "encoding": "roaring-base64",
+          "data": "OjAAAAAAAAA="
+        }
+      },
+      "observed_wall_time_ms": 42
+    },
+    "diagnostics": [
+      {
+        "phase": "validate",
+        "code": "exact_validation",
+        "summary": "Exact validation succeeded",
+        "detail_path": "diagnostics/exact.txt",
+        "truncated": false
+      }
+    ]
+  }
+}

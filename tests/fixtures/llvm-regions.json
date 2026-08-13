@@ -1,0 +1,49 @@
+{
+  "version": "2.0.1",
+  "type": "llvm.coverage.json.export",
+  "data": [
+    {
+      "files": [],
+      "functions": [
+        {
+          "name": "first_region",
+          "count": 3,
+          "regions": [
+            [1, 1, 12, 1, 3, 0, 0, 0],
+            [13, 1, 14, 1, 0, 0, 0, 0]
+          ],
+          "branches": [],
+          "filenames": ["src/lib.rs"]
+        },
+        {
+          "name": "second_region",
+          "count": 2,
+          "regions": [
+            [15, 1, 20, 1, 2, 0, 0, 0]
+          ],
+          "branches": [],
+          "filenames": ["src/lib.rs"]
+        },
+        {
+          "name": "integration_region",
+          "count": 1,
+          "regions": [
+            [1, 1, 3, 1, 1, 0, 0, 0]
+          ],
+          "branches": [],
+          "filenames": ["tests/integration.rs"]
+        },
+        {
+          "name": "named_test_region",
+          "count": 1,
+          "regions": [
+            [1, 1, 2, 1, 1, 0, 0, 0]
+          ],
+          "branches": [],
+          "filenames": ["src/helper_tests.rs"]
+        }
+      ],
+      "totals": {}
+    }
+  ]
+}

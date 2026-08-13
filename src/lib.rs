@@ -1,0 +1,161 @@
+pub mod artifact;
+pub mod cli;
+pub mod error;
+pub mod model;
+pub mod optimize;
+pub mod process;
+pub mod report;
+pub mod rust;
+pub mod store;
+pub mod workflow;
+
+pub use error::AppError;
+
+use cli::{Cli, Command};
+use process::SystemRunner;
+use rust::{DoctorOptions, doctor};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use store::Store;
+use workflow::{
+    AnalyzeRequest, AnalyzeWorkflow, RunPortfolioRequest, default_collector, run_portfolio,
+};
+
+pub fn run(cli: Cli) -> Result<(), AppError> {
+    run_with_signal_handler(cli, install_ctrl_c_handler)
+}
+
+fn run_with_signal_handler(
+    cli: Cli,
+    install_signal_handler: impl FnOnce(Arc<AtomicBool>) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    match cli.command {
+        Command::Doctor { branch } => {
+            let report = doctor(&SystemRunner, DoctorOptions { branch })?;
+            println!("{}", report.render());
+            Ok(())
+        }
+        Command::Analyze {
+            manifest_path,
+            branch,
+            refresh,
+            include,
+            exclude,
+            cargo_args,
+        } => {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            install_signal_handler(cancelled.clone())?;
+            run_analyze(
+                manifest_path,
+                branch,
+                refresh,
+                include,
+                exclude,
+                cargo_args,
+                cancelled,
+            )
+        }
+        Command::Report { campaign } => {
+            let cwd = std::env::current_dir()?;
+            let work_dir = workflow::workspace_work_dir(&cwd)?;
+            let store = Store::open(work_dir.join("cache.sqlite"))
+                .map_err(workflow::WorkflowError::from)?;
+            let campaign = campaign.map(testsweeper_campaign_id);
+            let rendered = workflow::report(&store, campaign)?;
+            print!("{}", rendered.terminal_text);
+            Ok(())
+        }
+        Command::Run {
+            portfolio,
+            allow_stale,
+        } => {
+            let request = RunPortfolioRequest::from_cli(portfolio, allow_stale)?;
+            run_portfolio(&SystemRunner, request)?;
+            Ok(())
+        }
+    }
+}
+
+fn install_ctrl_c_handler(cancelled: Arc<AtomicBool>) -> Result<(), AppError> {
+    ctrlc::set_handler(move || {
+        cancelled.store(true, Ordering::SeqCst);
+    })?;
+    Ok(())
+}
+
+fn run_analyze(
+    manifest_path: std::path::PathBuf,
+    branch: bool,
+    refresh: bool,
+    include: Vec<String>,
+    exclude: Vec<String>,
+    cargo_args: Vec<String>,
+    cancelled: Arc<AtomicBool>,
+) -> Result<(), AppError> {
+    let request = AnalyzeRequest::from_cli(
+        manifest_path,
+        branch,
+        refresh,
+        include,
+        exclude,
+        cargo_args,
+        cancelled,
+    )?;
+    let store_path = request.work_dir.join("cache.sqlite");
+    let mut store = Store::open(store_path).map_err(workflow::WorkflowError::from)?;
+    let runner = SystemRunner;
+    let collector = default_collector(&runner);
+    let mut workflow = AnalyzeWorkflow::new(&runner, &mut store, &collector);
+    let artifact = workflow.run(request)?;
+    print!(
+        "{}",
+        report::render_terminal(&artifact, false).map_err(workflow::WorkflowError::from)?
+    );
+    Ok(())
+}
+
+fn testsweeper_campaign_id(id: String) -> model::CampaignId {
+    model::CampaignId(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[test]
+    fn analyze_installs_ctrl_c_handler_for_shared_cancel_token() {
+        let installed_token = Arc::new(Mutex::new(None));
+        let seen = installed_token.clone();
+
+        let result = run_with_signal_handler(
+            Cli {
+                command: Command::Analyze {
+                    manifest_path: "/".into(),
+                    branch: false,
+                    refresh: false,
+                    include: Vec::new(),
+                    exclude: Vec::new(),
+                    cargo_args: Vec::new(),
+                },
+            },
+            |cancelled| {
+                cancelled.store(true, Ordering::SeqCst);
+                *seen.lock().unwrap() = Some(cancelled);
+                Ok(())
+            },
+        );
+
+        assert!(result.is_err());
+        assert!(
+            installed_token
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .load(Ordering::SeqCst)
+        );
+    }
+}

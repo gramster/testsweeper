@@ -1,0 +1,32 @@
+{
+  "version": "2.0.1",
+  "type": "llvm.coverage.json.export",
+  "data": [
+    {
+      "files": [],
+      "functions": [
+        {
+          "name": "covered_branches",
+          "count": 5,
+          "regions": [],
+          "branches": [
+            [3, 3, 3, 18, 0, 4, 0, 0, 0],
+            [7, 5, 7, 24, 5, 0, 0, 0, 0],
+            [9, 1, 9, 16, 0, 0, 0, 0, 0]
+          ],
+          "filenames": ["src/lib.rs"]
+        },
+        {
+          "name": "test_only_branch",
+          "count": 1,
+          "regions": [],
+          "branches": [
+            [1, 1, 1, 8, 1, 0, 0, 0, 0]
+          ],
+          "filenames": ["examples/demo.rs"]
+        }
+      ],
+      "totals": {}
+    }
+  ]
+}

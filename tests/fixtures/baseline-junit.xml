@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="2" skipped="0" failures="0" errors="0" time="0.201">
+    <testsuite name="crate::integration" tests="1" skipped="0" errors="0" failures="0">
+        <testcase name="same_name" classname="crate::integration" time="0.125"/>
+    </testsuite>
+    <testsuite name="crate" tests="1" skipped="0" errors="0" failures="0">
+        <testcase name="same_name" classname="crate" time="0.076"/>
+    </testsuite>
+</testsuites>

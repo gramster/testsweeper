@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+  <meta name="color-scheme" content="light dark">
+  <title>TestSweeper Explorer</title>
+  <style>{{ css|safe }}</style>
+</head>
+<body>
+  <a class="skip-link" href="#report-content">Skip to report</a>
+  <header class="masthead">
+    <div>
+      <p class="eyebrow">Evidence-bound test portfolio analysis</p>
+      <h1>TestSweeper Explorer</h1>
+    </div>
+    <p class="health" id="campaign-health" aria-live="polite">Loading campaign…</p>
+  </header>
+  <div class="app-shell">
+    <aside aria-label="Report views">
+      <p class="nav-label">Explore</p>
+      <div class="view-tabs" role="tablist" aria-orientation="vertical">
+        <button role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true" tabindex="0" data-view="overview">Overview</button>
+        <button role="tab" id="tab-portfolios" aria-controls="panel-portfolios" aria-selected="false" tabindex="-1" data-view="portfolios">Portfolios</button>
+        <button role="tab" id="tab-tests" aria-controls="panel-tests" aria-selected="false" tabindex="-1" data-view="tests">Tests</button>
+        <button role="tab" id="tab-coverage" aria-controls="panel-coverage" aria-selected="false" tabindex="-1" data-view="coverage">Coverage</button>
+        <button role="tab" id="tab-runs" aria-controls="panel-runs" aria-selected="false" tabindex="-1" data-view="runs">Runs</button>
+      </div>
+      <p class="nav-note">Recommendations are campaign candidates, not deletion instructions.</p>
+    </aside>
+    <main id="report-content" tabindex="-1">
+      <section role="tabpanel" id="panel-overview" aria-labelledby="tab-overview" data-view="overview">
+        <div class="panel-heading"><div><p class="eyebrow">Campaign health</p><h2>Overview</h2></div></div>
+        <div class="metric-grid" id="overview-metrics"></div>
+        <div class="split-grid">
+          <article class="card chart-card">
+            <div class="card-heading"><div><p class="eyebrow">Trade-off frontier</p><h3>Coverage against estimated work</h3></div></div>
+            <div id="overview-pareto"></div>
+          </article>
+          <article class="card">
+            <div class="card-heading"><div><p class="eyebrow">Attention</p><h3>Diagnostics</h3></div></div>
+            <div id="overview-diagnostics"></div>
+          </article>
+        </div>
+      </section>
+
+      <section role="tabpanel" id="panel-portfolios" aria-labelledby="tab-portfolios" data-view="portfolios" hidden>
+        <div class="panel-heading"><div><p class="eyebrow">Choose a confidence target</p><h2>Portfolios</h2></div></div>
+        <div class="portfolio-layout">
+          <div class="portfolio-picker" id="portfolio-picker" role="list" aria-label="Available portfolios"></div>
+          <article class="card" id="portfolio-detail" aria-live="polite"></article>
+        </div>
+      </section>
+
+      <section role="tabpanel" id="panel-tests" aria-labelledby="tab-tests" data-view="tests" hidden>
+        <div class="panel-heading"><div><p class="eyebrow">Measured test evidence</p><h2>Tests</h2></div></div>
+        <div class="toolbar">
+          <label for="test-filter">Filter tests</label>
+          <input id="test-filter" type="search" role="searchbox" placeholder="Name, package, target, outcome, portfolio">
+          <span id="test-count" aria-live="polite"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr>
+              <th scope="col"><button class="sort-button" data-sort="name">Test <span aria-hidden="true">↕</span></button></th>
+              <th scope="col"><button class="sort-button" data-sort="outcome">Outcome <span aria-hidden="true">↕</span></button></th>
+              <th scope="col"><button class="sort-button numeric" data-sort="duration_ms">Duration <span aria-hidden="true">↕</span></button></th>
+              <th scope="col"><button class="sort-button numeric" data-sort="unique_contribution">Unique <span aria-hidden="true">↕</span></button></th>
+              <th scope="col">Membership</th>
+            </tr></thead>
+            <tbody id="test-rows"></tbody>
+          </table>
+        </div>
+        <article class="card test-detail" id="test-detail" aria-live="polite"></article>
+      </section>
+
+      <section role="tabpanel" id="panel-coverage" aria-labelledby="tab-coverage" data-view="coverage" hidden>
+        <div class="panel-heading"><div><p class="eyebrow">Provider redundancy</p><h2>Coverage</h2></div></div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Family</th><th>Workspace file</th><th class="numeric">Elements</th><th class="numeric">Unique</th><th class="numeric">Redundant</th><th class="numeric">Max providers</th></tr></thead>
+          <tbody id="coverage-rows"></tbody>
+        </table></div>
+      </section>
+
+      <section role="tabpanel" id="panel-runs" aria-labelledby="tab-runs" data-view="runs" hidden>
+        <div class="panel-heading"><div><p class="eyebrow">Reproducibility and invalidation</p><h2>Runs</h2></div></div>
+        <div class="split-grid">
+          <article class="card"><h3>Campaign metadata</h3><dl class="run-list" id="run-rows"></dl></article>
+          <article class="card"><h3>Incomplete diagnostics</h3><div id="run-diagnostics"></div></article>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script id="testsweeper-data" type="application/json">{{ embedded_json|safe }}</script>
+  <script>{{ js|safe }}</script>
+</body>
+</html>

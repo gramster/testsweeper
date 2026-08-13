@@ -1,0 +1,10 @@
+{
+  "name": "testsweeper-browser-tests",
+  "private": true,
+  "scripts": {
+    "test": "cargo test --test report_html writes_browser_fixture -- --exact && playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.62.1"
+  }
+}

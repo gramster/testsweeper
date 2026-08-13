@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stable:
+    name: Stable (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Lint all targets
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test all targets
+        run: cargo test --all-targets
+
+      - name: Restore stable acceptance tools
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-nextest
+            ~/.cargo/bin/cargo-llvm-cov
+          key: ${{ runner.os }}-testsweeper-tools-nextest-0.9.143-llvm-cov-0.8.7
+      - name: Install stable acceptance tools
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo nextest --version | grep -F '0.9.143' || cargo install cargo-nextest --version 0.9.143 --locked --force
+          cargo llvm-cov --version | grep -F '0.8.7' || cargo install cargo-llvm-cov --version 0.8.7 --locked --force
+      - name: Gate stable capabilities
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo run -- doctor
+      - name: Run real stable fixture
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          TESTSWEEPER_E2E: "1"
+        run: cargo test --test e2e analyzes_fixture_workspace_and_certifies_exact_without_ignored_tests -- --ignored --exact
+      - name: Enforce optimizer scale budget
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --release --test scale optimizer_meets_v1_scale_budget -- --ignored --exact
+
+      - name: Install browser dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          npm ci
+          npx playwright install chromium
+      - name: Test offline report
+        if: matrix.os == 'ubuntu-latest'
+        run: npx playwright test
+
+      - name: Clone pinned Camino workspace
+        if: matrix.os == 'ubuntu-latest'
+        run: git clone https://github.com/camino-rs/camino.git target/acceptance/camino
+      - name: Check out Camino 1.2.3 commit
+        if: matrix.os == 'ubuntu-latest'
+        run: git -C target/acceptance/camino checkout --detach 0b4c744aa4f312ce519fd0e86daae780c1f86b01
+      - name: Analyze pinned Camino workspace
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo run -- analyze --manifest-path target/acceptance/camino/Cargo.toml -- --workspace --all-features
+      - name: Verify Camino campaign and Exact portfolio
+        if: matrix.os == 'ubuntu-latest'
+        run: >-
+          jq -e '
+            .analysis.campaign.status == "complete" and
+            .analysis.validation.verified == true and
+            any(.analysis.portfolios[]; .name == "exact" and .verified == true)
+          ' target/acceptance/camino/target/testsweeper/artifact.json
+
+  nightly-branch-coverage:
+    name: Nightly branch coverage (optional)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    continue-on-error: true
+
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools-preview
+      - name: Restore nightly acceptance tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-nextest
+            ~/.cargo/bin/cargo-llvm-cov
+          key: ${{ runner.os }}-testsweeper-nightly-tools-nextest-0.9.143-llvm-cov-0.8.7
+      - name: Install nightly acceptance tools
+        run: |
+          cargo nextest --version | grep -F '0.9.143' || cargo install cargo-nextest --version 0.9.143 --locked --force
+          cargo llvm-cov --version | grep -F '0.8.7' || cargo install cargo-llvm-cov --version 0.8.7 --locked --force
+      - name: Gate nightly branch capabilities
+        run: cargo run -- doctor --branch
+      - name: Run nightly branch-coverage fixture
+        env:
+          TESTSWEEPER_E2E: "1"
+          TESTSWEEPER_BRANCH_E2E: "1"
+        run: cargo test --test e2e analyzes_fixture_workspace_and_certifies_exact_without_ignored_tests -- --ignored --exact

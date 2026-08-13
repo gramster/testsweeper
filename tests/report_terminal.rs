@@ -82,13 +82,18 @@ fn portfolio_manifests_are_portable_sorted_and_collision_free() {
         manifest["all_observed_tests"].is_array(),
         "manifest must carry the full observed-test set, not just this portfolio's selection"
     );
+    assert_eq!(
+        manifest["all_observed_tests"].as_array().unwrap().len(),
+        842,
+        "all_observed_tests must carry every test the campaign observed (842), not just this portfolio's 214 selected tests: {manifest}"
+    );
     assert!(
         manifest["all_observed_tests"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|test| test["name"] == "test_000"),
-        "all_observed_tests must include every test the campaign observed, not just selected ones: {manifest}"
+            .any(|test| test["name"] == "test_500"),
+        "all_observed_tests must include tests outside the Exact portfolio's 0..214 selection (e.g. test_500), not just selected ones: {manifest}"
     );
 }
 

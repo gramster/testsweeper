@@ -49,6 +49,7 @@ struct PortfolioManifestV1<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     fingerprint_inputs: Option<&'a Value>,
     tests: Vec<TestKeyV1>,
+    all_observed_tests: Vec<TestKeyV1>,
 }
 
 pub fn write_all_renderers(
@@ -103,6 +104,14 @@ pub fn write_portfolio_manifests_with_fingerprint_inputs(
     if validation_status != "verified" && exact_manifest_path.exists() {
         fs::remove_file(&exact_manifest_path)?;
     }
+    let mut all_observed_tests: Vec<TestKeyV1> = artifact
+        .analysis
+        .tests
+        .iter()
+        .map(|test| test.key.clone())
+        .collect();
+    all_observed_tests.sort();
+
     let mut written = BTreeMap::new();
     for portfolio in &artifact.analysis.portfolios {
         if portfolio.name == PortfolioNameV1::Exact && validation_status != "verified" {
@@ -118,6 +127,7 @@ pub fn write_portfolio_manifests_with_fingerprint_inputs(
             validation_status,
             fingerprint_inputs,
             tests,
+            all_observed_tests: all_observed_tests.clone(),
         };
         let path = work_dir.join(format!(
             "portfolio-{}.json",

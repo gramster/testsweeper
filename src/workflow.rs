@@ -690,6 +690,8 @@ pub struct PortfolioManifest {
     pub tests: Vec<TestKey>,
     #[serde(default)]
     pub filterset: Option<String>,
+    #[serde(default)]
+    pub all_observed_tests: Vec<TestKey>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -935,6 +937,7 @@ fn prepare_selected_portfolio(
         fingerprint_inputs: Some(fingerprint_inputs.into()),
         tests: selected.to_vec(),
         filterset: None,
+        all_observed_tests: Vec::new(),
     };
     write_portfolio_tool_config(&request.work_dir, &manifest)
 }
@@ -1611,6 +1614,7 @@ mod tests {
                 fingerprint_inputs: None,
                 tests: vec![test_key("fixture", "covers_shared")],
                 filterset: None,
+                all_observed_tests: Vec::new(),
             })
             .unwrap(),
         )

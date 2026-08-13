@@ -78,6 +78,18 @@ fn portfolio_manifests_are_portable_sorted_and_collision_free() {
     assert_eq!(manifest["tests"][0]["name"], "test_000");
     assert_eq!(manifest["tests"][213]["name"], "test_213");
     assert!(manifest.get("filterset").is_none());
+    assert!(
+        manifest["all_observed_tests"].is_array(),
+        "manifest must carry the full observed-test set, not just this portfolio's selection"
+    );
+    assert!(
+        manifest["all_observed_tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|test| test["name"] == "test_000"),
+        "all_observed_tests must include every test the campaign observed, not just selected ones: {manifest}"
+    );
 }
 
 fn complete_fixture() -> ArtifactEnvelope {

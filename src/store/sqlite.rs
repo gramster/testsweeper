@@ -172,6 +172,7 @@ impl Store {
         campaign_id: &CampaignId,
         mutant: &MutantRecord,
     ) -> StoreResult<()> {
+        let now = now_timestamp()?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -192,6 +193,10 @@ impl Store {
                 mutant.diff,
             ],
         )?;
+        transaction.execute(
+            "UPDATE campaigns SET updated_at = ?2 WHERE id = ?1",
+            params![campaign_id.0, now],
+        )?;
         transaction.commit()?;
         Ok(())
     }
@@ -203,6 +208,7 @@ impl Store {
         test_key: &TestKey,
         outcome: MutantOutcome,
     ) -> StoreResult<()> {
+        let now = now_timestamp()?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -216,6 +222,10 @@ impl Store {
                 serde_json::to_string(test_key)?,
                 mutant_outcome_to_str(outcome),
             ],
+        )?;
+        transaction.execute(
+            "UPDATE campaigns SET updated_at = ?2 WHERE id = ?1",
+            params![campaign_id.0, now],
         )?;
         transaction.commit()?;
         Ok(())

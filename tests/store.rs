@@ -104,6 +104,39 @@ fn mutant_results_resume_and_score_correctly() {
 
     let results = store.mutant_results(&campaign.id).unwrap();
     assert_eq!(results.len(), 2);
+    assert!(results.contains(&(
+        mutant.mutant_id.clone(),
+        killer.clone(),
+        MutantOutcome::Killed
+    )));
+    assert!(results.contains(&(
+        mutant.mutant_id.clone(),
+        survivor.clone(),
+        MutantOutcome::Survived
+    )));
+
+    // save_mutant_result upserts: re-saving the survivor as killed must
+    // overwrite the prior outcome, not add a second row.
+    store
+        .save_mutant_result(
+            &campaign.id,
+            &mutant.mutant_id,
+            &survivor,
+            MutantOutcome::Killed,
+        )
+        .unwrap();
+    let updated_results = store.mutant_results(&campaign.id).unwrap();
+    assert_eq!(updated_results.len(), 2);
+    assert!(updated_results.contains(&(
+        mutant.mutant_id.clone(),
+        survivor.clone(),
+        MutantOutcome::Killed
+    )));
+    assert!(!updated_results.contains(&(
+        mutant.mutant_id.clone(),
+        survivor.clone(),
+        MutantOutcome::Survived
+    )));
 
     let stored = store.stored_mutants(&campaign.id).unwrap();
     assert_eq!(stored, vec![mutant]);

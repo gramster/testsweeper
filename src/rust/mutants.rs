@@ -111,10 +111,7 @@ mod tests {
     #[test]
     fn list_mutants_command_passes_globs_and_captures_full_stdout() {
         let cwd = Path::new("/workspace");
-        let spec = list_mutants_command(
-            cwd,
-            &["crate-a/**".to_owned(), "crate-b/**".to_owned()],
-        );
+        let spec = list_mutants_command(cwd, &["crate-a/**".to_owned(), "crate-b/**".to_owned()]);
 
         assert_eq!(
             spec.display(),

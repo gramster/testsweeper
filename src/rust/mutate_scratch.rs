@@ -129,18 +129,44 @@ fn resolve_within_root(root: &Path, relative: &Path) -> Result<PathBuf, String> 
 }
 
 /// True if `source_root` and `scratch_root` are the same directory, or one
-/// is nested inside the other. `prepare` copies from `source_root` and
-/// `remove_dir_all`s `scratch_root` before copying into it -- if the two
-/// overlapped, that `remove_dir_all` (or the copy itself) could destroy or
-/// corrupt the user's real source tree, which is the one thing this whole
-/// module exists to prevent. This is a lexical check on the paths as given
-/// (no symlink resolution), which is sufficient to catch the caller
-/// mistakes this guards against (e.g. accidentally passing the same path
-/// twice, or nesting the scratch dir under the workspace being copied).
+/// is nested inside the other, after resolving symlinks. `prepare` copies
+/// from `source_root` and `remove_dir_all`s `scratch_root` before copying
+/// into it -- if the two overlapped, that `remove_dir_all` (or the copy
+/// itself) could destroy or corrupt the user's real source tree, which is
+/// the one thing this whole module exists to prevent. A purely lexical
+/// comparison would miss the case where `source_root` (or an ancestor of
+/// it) is a symlink pointing at the same directory `scratch_root` names
+/// directly, so both paths are resolved via `canonicalize_best_effort`
+/// before comparing.
 fn paths_overlap(source_root: &Path, scratch_root: &Path) -> bool {
-    source_root == scratch_root
-        || scratch_root.starts_with(source_root)
-        || source_root.starts_with(scratch_root)
+    let source_resolved = canonicalize_best_effort(source_root);
+    let scratch_resolved = canonicalize_best_effort(scratch_root);
+    source_resolved == scratch_resolved
+        || scratch_resolved.starts_with(&source_resolved)
+        || source_resolved.starts_with(&scratch_resolved)
+}
+
+/// Resolves symlinks/`..` for comparison purposes even when `path` (or a
+/// suffix of it) doesn't exist yet -- `scratch_root` is typically created by
+/// `prepare` itself, so it can't be `fs::canonicalize`d directly. Walks up
+/// to the nearest existing ancestor, canonicalizes that, and re-appends the
+/// non-existent suffix (which by definition can't itself be a symlink).
+/// Falls back to the original path unresolved if no ancestor exists.
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let mut suffix = PathBuf::new();
+    let mut probe = path;
+    loop {
+        if let Ok(resolved) = probe.canonicalize() {
+            return resolved.join(suffix);
+        }
+        match (probe.parent(), probe.file_name()) {
+            (Some(parent), Some(name)) => {
+                suffix = Path::new(name).join(suffix);
+                probe = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 /// cargo-mutants puts a human-readable description of the mutation (e.g.
@@ -352,6 +378,29 @@ mod tests {
         // must survive -- prepare must not have called remove_dir_all on
         // scratch_parent, which would have deleted nested_source too.
         assert!(nested_source.join("Cargo.toml").is_file());
+    }
+
+    #[test]
+    fn prepare_rejects_a_scratch_root_that_is_a_symlink_alias_of_the_source_root() {
+        use std::os::unix::fs::symlink;
+
+        let real_source = tempfile::tempdir().unwrap();
+        std::fs::write(real_source.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+
+        // A symlink pointing at the real source directory: lexically
+        // unrelated to real_source.path(), but the same directory once
+        // resolved.
+        let alias_parent = tempfile::tempdir().unwrap();
+        let source_alias = alias_parent.path().join("source-alias");
+        symlink(real_source.path(), &source_alias).unwrap();
+
+        // scratch_root == the real (non-symlinked) source path -- a naive
+        // lexical comparison against source_alias would see no overlap.
+        let error = ScratchWorkspace::prepare(&source_alias, real_source.path()).unwrap_err();
+        assert!(matches!(error, ScratchError::InvalidScratchRoot(_)));
+        // The real source directory must survive -- prepare must not have
+        // called remove_dir_all on it via the alias.
+        assert!(real_source.path().join("Cargo.toml").is_file());
     }
 
     #[test]

@@ -1020,7 +1020,7 @@ pub fn run_mutate(
         }
     }
 
-    persist_mutation_scored_artifact(store, &id, input, mutants.len(), tested, dropped_by_budget)?;
+    persist_mutation_scored_artifact(store, &id, input, mutants.len(), dropped_by_budget)?;
 
     Ok(MutateSummary {
         mutants_generated: mutants.len(),
@@ -1109,7 +1109,6 @@ fn persist_mutation_scored_artifact(
     id: &crate::model::CampaignId,
     input: OptimizationInput,
     mutants_generated: usize,
-    mutants_tested: usize,
     mutants_dropped_by_budget: usize,
 ) -> Result<(), WorkflowError> {
     let results = store.mutant_results(id)?;
@@ -1204,6 +1203,18 @@ fn persist_mutation_scored_artifact(
             .get(&crate::model::TestKey::from(test.key.clone()))
             .copied();
     }
+    // How many mutants *this invocation* actually ran candidates against is
+    // MutateSummary's job to report (it's the useful per-run progress
+    // figure) -- on a fully resumed run with nothing left pending, that's
+    // legitimately 0, even though the campaign has substantial history. The
+    // persisted summary describes the campaign as a whole, so it's derived
+    // from the full `results` fetched above (already every (mutant, test)
+    // pair ever recorded for this campaign), counting distinct mutant ids.
+    let mutants_tested = results
+        .iter()
+        .map(|(mutant_id, _, _)| mutant_id.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
     analysis.mutation_summary = Some(crate::artifact::MutationSummaryV1 {
         generated: mutants_generated as u64,
         tested: mutants_tested as u64,
@@ -1236,11 +1247,12 @@ fn persist_mutation_scored_artifact(
 ///
 /// The copy is intentionally long-lived and is never deleted, exactly like a
 /// `target/` directory: `ScratchWorkspace::prepare_or_reuse` re-copies it
-/// when the campaign fingerprint changes, and reusing it in between is what
-/// keeps build caches warm and gives crash recovery a marker file to find.
-/// The digest is SHA-256 rather than `DefaultHasher`, whose output std
-/// explicitly does not guarantee across Rust releases -- a toolchain upgrade
-/// would otherwise orphan the previous copy at an unfindable path.
+/// whenever the live source tree's fingerprint changes, and reusing it in
+/// between is what keeps build caches warm and gives crash recovery a marker
+/// file to find. The digest is SHA-256 rather than `DefaultHasher`, whose
+/// output std explicitly does not guarantee across Rust releases -- a
+/// toolchain upgrade would otherwise orphan the previous copy at an
+/// unfindable path.
 fn mutate_scratch_root(workspace_root: &Path) -> PathBuf {
     use sha2::{Digest, Sha256};
 
@@ -2658,6 +2670,18 @@ mod tests {
         assert!(
             commands.is_empty(),
             "a fully-resumed run runs no commands at all: {commands:?}"
+        );
+        // MutateSummary.mutants_tested (just asserted above) is correctly 0
+        // -- this invocation tested nothing new. The *persisted* artifact
+        // describes the campaign as a whole, though, and must not regress to
+        // 0 just because the most recent invocation had nothing left to do.
+        let stored = store.load_campaign(&campaign_id).unwrap();
+        let (envelope, _) = load_report_state(&stored.metadata).unwrap().unwrap();
+        assert_eq!(
+            envelope.analysis.mutation_summary.unwrap().tested,
+            2,
+            "the persisted summary must reflect the campaign's full history, \
+             not just this invocation's (empty) delta"
         );
 
         let refresh_runner = MutateFakeRunner::new(vec!["covers_unique".to_owned()]);

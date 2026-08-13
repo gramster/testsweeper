@@ -69,6 +69,12 @@ fn mutation_quality_appears_when_present_and_is_silent_when_absent() {
     assert!(text.contains("test_000"));
     assert!(text.contains("75.00%"));
     assert!(
+        text.contains("fixture-bin::test_000"),
+        "per-test lines must include the binary id, not just the bare test \
+         name, so two tests with the same name in different binaries aren't \
+         indistinguishable in the report: {text}"
+    );
+    assert!(
         text.contains("12 mutants generated"),
         "expected the generated count to appear"
     );

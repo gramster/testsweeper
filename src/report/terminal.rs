@@ -173,7 +173,8 @@ fn write_mutation_summary(
         for test in scored {
             writeln!(
                 output,
-                "  {}: {:.2}% mutation kill rate",
+                "  {}::{}: {:.2}% mutation kill rate",
+                test.key.binary_id,
                 test.key.name,
                 test.mutation_quality.unwrap_or(0.0) * 100.0,
             )?;

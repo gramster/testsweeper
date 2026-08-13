@@ -108,6 +108,8 @@ testsweeper run p90
 
 Before running, TestSweeper re-checks that your workspace hasn't changed since the portfolio was generated (same source, same Cargo arguments, same tool versions). If it has, `run` refuses and asks you to re-analyze — or pass `--allow-stale` if you're confident the old evidence is still close enough for your purposes.
 
+By default, `run` also includes any test that's new since the last `analyze` — Nextest discovers it live, so a test you just wrote doesn't silently go unrun just because you haven't re-analyzed yet. This only adds genuinely new tests; portfolio selection itself (what's deliberately excluded from p95, etc.) is unchanged. Since writing a new test changes your source, the staleness check above still applies — you'll typically need `--allow-stale` too. Pass `--known-only` to turn this off and run exactly the analyzed portfolio, nothing more (useful in CI, where you want to reproduce precisely what `analyze` verified).
+
 ## What TestSweeper writes to disk
 
 Everything lives under `target/testsweeper/` in the workspace you ran `analyze` from:

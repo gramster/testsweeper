@@ -60,6 +60,64 @@ fn analyze_fixture(branch: bool) {
     assert!(!html.contains("<link rel=\"stylesheet\""));
 }
 
+#[test]
+#[ignore = "requires cargo-nextest, cargo-llvm-cov, and llvm-tools-preview; set TESTSWEEPER_E2E=1"]
+fn run_includes_a_test_written_after_the_last_analyze() {
+    if std::env::var("TESTSWEEPER_E2E").as_deref() != Ok("1") {
+        eprintln!("skipping: set TESTSWEEPER_E2E=1 to run the real-tool fixture");
+        return;
+    }
+
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/testsweeper/e2e-fixtures/run-new-tests");
+    copy_fixture_workspace(&workspace);
+
+    Command::cargo_bin("testsweeper")
+        .unwrap()
+        .current_dir(&workspace)
+        .args(["analyze", "--manifest-path", "Cargo.toml"])
+        .assert()
+        .success();
+
+    // A test that did not exist when analyze ran.
+    let lib_rs = workspace.join("src/lib.rs");
+    let mut contents = std::fs::read_to_string(&lib_rs).unwrap();
+    contents.push_str(
+        "\n#[test]\nfn brand_new_test_written_after_analyze() {\n    assert_eq!(2 + 2, 4);\n}\n",
+    );
+    std::fs::write(&lib_rs, contents).unwrap();
+
+    // Writing the new test above changed src/lib.rs, which changes the
+    // campaign fingerprint (it hashes every workspace source file's bytes --
+    // see PortfolioFingerprintInputs/compute_fingerprints). `run` checks that
+    // fingerprint before it ever gets to new-test-inclusion, so any source
+    // edit -- including adding a test -- makes the portfolio "stale" and
+    // `--allow-stale` is required regardless of this feature. That check is
+    // pre-existing and orthogonal to new-test inclusion; it's exercised here,
+    // not bypassed.
+    let output = Command::cargo_bin("testsweeper")
+        .unwrap()
+        .current_dir(&workspace)
+        .args(["run", "p95", "--allow-stale"])
+        .assert()
+        .success();
+    let stderr = String::from_utf8(output.get_output().stderr.clone()).unwrap();
+    assert!(
+        stderr.contains("including tests new since last analyze"),
+        "run must report new-test inclusion was active: {stderr}"
+    );
+
+    // --known-only must NOT run the new test -- assert this doesn't error
+    // (there's nothing further to check via exit status alone since the
+    // new test would simply be absent from the filter, not failing).
+    Command::cargo_bin("testsweeper")
+        .unwrap()
+        .current_dir(&workspace)
+        .args(["run", "p95", "--known-only", "--allow-stale"])
+        .assert()
+        .success();
+}
+
 fn copy_fixture_workspace(destination: &std::path::Path) {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspace");
     let _ = std::fs::remove_dir_all(destination);

@@ -27,10 +27,18 @@ impl ScratchWorkspace {
                 scratch_root.display()
             )));
         }
+        // scratch_root's name is a predictable hash of the workspace path
+        // (see mutate_scratch_root), and it lives under a shared, often
+        // world-writable temp directory. `remove_dir_all` + `create_dir_all`
+        // + restrictive permissions closes the window where another local
+        // user could pre-create or swap in a directory here between checks:
+        // whatever existed at this path is discarded unconditionally before
+        // the copy, and what's left is owned solely by this process.
         if scratch_root.exists() {
             std::fs::remove_dir_all(scratch_root)?;
         }
         std::fs::create_dir_all(scratch_root)?;
+        restrict_to_owner(scratch_root)?;
         copy_tree(source_root, scratch_root)?;
         Ok(Self {
             root: scratch_root.to_path_buf(),
@@ -50,10 +58,19 @@ impl ScratchWorkspace {
     ///
     /// Reuse is only safe while the copy still matches the sources the
     /// mutants' diffs were generated from, so the copy records an `identity`
-    /// (the caller passes the campaign fingerprint, which by construction
-    /// changes whenever the sources or environment do). A copy whose recorded
-    /// identity differs -- or that has none, e.g. one left by an older
-    /// version -- is discarded and re-copied.
+    /// (the caller passes a fresh hash of the current source tree, which
+    /// changes whenever the sources do). A copy whose recorded identity
+    /// differs -- or that has none, e.g. one left by an older version -- is
+    /// discarded and re-copied.
+    ///
+    /// `scratch_root`'s name is a predictable hash of the workspace path
+    /// (see `mutate_scratch_root`) under a shared temp directory, so an
+    /// existing directory there is untrusted until proven otherwise: it's
+    /// only reused if it's a real directory (not a symlink another local
+    /// user could have planted to redirect the copy/build elsewhere) with
+    /// permissions restricted to this process's owner (see
+    /// `restrict_to_owner`) -- anything else is discarded and re-copied
+    /// exactly like a stale identity would be, never trusted as-is.
     pub fn prepare_or_reuse(
         source_root: &Path,
         scratch_root: &Path,
@@ -74,7 +91,7 @@ impl ScratchWorkspace {
         let existing = Self {
             root: scratch_root.to_path_buf(),
         };
-        if scratch_root.is_dir()
+        if is_trustworthy_directory(scratch_root)?
             && std::fs::read_to_string(existing.identity_path())
                 .ok()
                 .as_deref()
@@ -241,6 +258,52 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
     }
 }
 
+/// Restricts `path` (already created) to owner-only access. `scratch_root`
+/// lives under a shared, often world-writable temp directory at a
+/// predictable name -- another local user must not be able to read, write,
+/// or traverse into it once this process owns it.
+#[cfg(unix)]
+fn restrict_to_owner(path: &Path) -> Result<(), ScratchError> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restrict_to_owner(_path: &Path) -> Result<(), ScratchError> {
+    Ok(())
+}
+
+/// True if an existing `path` is safe to reuse as-is: a real directory (not
+/// a symlink another local user could have planted to redirect the copy or
+/// its later `cargo build` somewhere attacker-controlled) with permissions
+/// restricted to this process's owner, exactly as `prepare` leaves it. A
+/// predictable path under a shared temp directory is otherwise
+/// unauthenticated -- anything not meeting this bar is treated the same as
+/// a stale copy: discarded and re-copied, never trusted.
+fn is_trustworthy_directory(path: &Path) -> Result<bool, ScratchError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Ok(false);
+    }
+    Ok(has_owner_only_permissions(&metadata))
+}
+
+#[cfg(unix)]
+fn has_owner_only_permissions(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o777 == 0o700
+}
+
+#[cfg(not(unix))]
+fn has_owner_only_permissions(_metadata: &std::fs::Metadata) -> bool {
+    true
+}
+
 /// cargo-mutants puts a human-readable description of the mutation (e.g.
 /// `replace classify -> &'static str with ""`) in the `+++` header line
 /// instead of a real file path. `diffy::Patch::from_str` parses that line
@@ -372,6 +435,94 @@ mod tests {
 
         assert!(!refreshed.root.join("stale").exists());
         assert!(refreshed.root.join("src/lib.rs").is_file());
+    }
+
+    #[test]
+    fn prepare_creates_the_scratch_root_with_owner_only_permissions() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        let scratch_parent = tempfile::tempdir().unwrap();
+        let scratch_root = scratch_parent.path().join("scratch");
+
+        let scratch = ScratchWorkspace::prepare(source.path(), &scratch_root).unwrap();
+
+        assert!(has_owner_only_permissions(
+            &std::fs::metadata(&scratch.root).unwrap()
+        ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prepare_or_reuse_discards_an_existing_directory_with_group_or_other_access() {
+        // scratch_root's name is a predictable hash of the workspace path
+        // under a shared temp directory (see mutate_scratch_root); another
+        // local user could pre-create it -- with a forged identity file --
+        // before this process's first mutate run. Even if the forged
+        // identity happens to match, permissions that aren't exactly
+        // owner-only must never be trusted.
+        use std::os::unix::fs::PermissionsExt;
+
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        std::fs::create_dir_all(source.path().join("src")).unwrap();
+        std::fs::write(source.path().join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+        let scratch_parent = tempfile::tempdir().unwrap();
+        let scratch_root = scratch_parent.path().join("scratch");
+
+        // Simulate a planted directory: correct identity file, but
+        // world-writable.
+        std::fs::create_dir_all(&scratch_root).unwrap();
+        std::fs::write(
+            scratch_root.join(".testsweeper-mutate-source"),
+            "planted-identity",
+        )
+        .unwrap();
+        std::fs::write(scratch_root.join("planted"), "attacker-controlled").unwrap();
+        std::fs::set_permissions(&scratch_root, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let result =
+            ScratchWorkspace::prepare_or_reuse(source.path(), &scratch_root, "planted-identity")
+                .unwrap();
+
+        assert!(
+            !result.root.join("planted").exists(),
+            "a directory with unsafe permissions must never be reused, even with a matching identity"
+        );
+        assert!(result.root.join("src/lib.rs").is_file());
+        assert!(has_owner_only_permissions(
+            &std::fs::metadata(&result.root).unwrap()
+        ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prepare_or_reuse_discards_an_existing_symlink_at_the_scratch_root() {
+        use std::os::unix::fs::symlink;
+
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        std::fs::create_dir_all(source.path().join("src")).unwrap();
+        std::fs::write(source.path().join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+        let scratch_parent = tempfile::tempdir().unwrap();
+        let scratch_root = scratch_parent.path().join("scratch");
+
+        // A symlink at the predictable scratch path, pointing somewhere the
+        // attacker controls.
+        let elsewhere = tempfile::tempdir().unwrap();
+        symlink(elsewhere.path(), &scratch_root).unwrap();
+
+        let result =
+            ScratchWorkspace::prepare_or_reuse(source.path(), &scratch_root, "any-identity")
+                .unwrap();
+
+        assert!(
+            !std::fs::symlink_metadata(&result.root)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "prepare must replace a symlinked scratch root with a real, owned directory"
+        );
+        assert!(result.root.join("src/lib.rs").is_file());
     }
 
     #[test]

@@ -952,14 +952,29 @@ pub fn run_mutate(
             .map(|test| (test.key.clone(), test))
             .collect::<BTreeMap<_, _>>();
 
-        // Reuses the copy prepared for this campaign's sources when one is
+        // Reuses the copy prepared for this workspace's sources when one is
         // there (keeping its build cache warm and reverting any mutant a
-        // previous run left applied), re-copying only when the campaign
-        // fingerprint says the sources changed.
+        // previous run left applied), re-copying only when the sources on
+        // disk have actually changed since that copy was made. The identity
+        // is a *fresh* hash of the current source tree, computed on every
+        // invocation -- not the campaign's stored (analyze-time) fingerprint,
+        // which never changes for a given campaign regardless of later edits
+        // to the working tree. Keying reuse on the stale campaign fingerprint
+        // would let a second `mutate` run silently reuse a scratch copy made
+        // from an earlier, now-superseded edit of the source, scoring
+        // mutants against code that no longer exists.
+        let live_source_identity = compute_fingerprints(&FingerprintInput {
+            files: vec![request.workspace_root.join("Cargo.toml")],
+            cargo_args: Vec::new(),
+            environment: BTreeMap::new(),
+            tool_versions: BTreeMap::new(),
+            coverage_options: BTreeMap::new(),
+        })?
+        .semantic;
         let scratch = crate::rust::ScratchWorkspace::prepare_or_reuse(
             &request.workspace_root,
             &request.scratch_root,
-            &stored.campaign.fingerprint.0,
+            &live_source_identity,
         )?;
         let tool_config_dir = request.work_dir.join("mutate-config").join(&id.0);
         for (mutant, keys) in pending {
@@ -1829,9 +1844,9 @@ mod tests {
     use crate::store::Store;
 
     use super::{
-        AnalyzeRequest, AnalyzeWorkflow, CollectorApi, RunPortfolioRequest, WorkflowError,
-        load_report_state, report, run_mutate, run_portfolio, stored_work_dir, test_key,
-        validate_exact, workspace_work_dir,
+        AnalyzeRequest, AnalyzeWorkflow, CollectorApi, FingerprintInput, RunPortfolioRequest,
+        WorkflowError, compute_fingerprints, load_report_state, report, run_mutate, run_portfolio,
+        stored_work_dir, test_key, validate_exact, workspace_work_dir,
     };
 
     #[test]
@@ -2771,6 +2786,61 @@ mod tests {
         // The scratch copy is intentionally long-lived (see
         // `mutate_scratch_root`), so this test cleans up after itself.
         std::fs::remove_dir_all(&scratch_root).unwrap();
+    }
+
+    #[test]
+    fn live_source_identity_changes_when_workspace_files_change() {
+        // Pins the fix for a real staleness bug: prepare_or_reuse's identity
+        // must reflect the *current* source tree, not a value that stays
+        // fixed for the campaign's whole lifetime. If it didn't, a second
+        // `mutate` run after editing the source between invocations would
+        // silently reuse a scratch copy holding the earlier edit's bytes.
+        let temp = tempdir().unwrap();
+        write_minimal_workspace(temp.path());
+        let identity_before = compute_fingerprints(&FingerprintInput {
+            files: vec![temp.path().join("Cargo.toml")],
+            cargo_args: Vec::new(),
+            environment: BTreeMap::new(),
+            tool_versions: BTreeMap::new(),
+            coverage_options: BTreeMap::new(),
+        })
+        .unwrap()
+        .semantic;
+
+        std::fs::write(
+            temp.path().join("src/lib.rs"),
+            "pub fn fixture() -> bool { false }\n",
+        )
+        .unwrap();
+        let identity_after = compute_fingerprints(&FingerprintInput {
+            files: vec![temp.path().join("Cargo.toml")],
+            cargo_args: Vec::new(),
+            environment: BTreeMap::new(),
+            tool_versions: BTreeMap::new(),
+            coverage_options: BTreeMap::new(),
+        })
+        .unwrap()
+        .semantic;
+
+        assert_ne!(
+            identity_before, identity_after,
+            "editing a workspace source file must change the identity used to \
+             decide whether run_mutate's scratch copy can be reused"
+        );
+
+        // Re-running the identical computation on the unchanged tree must be
+        // stable, or every mutate invocation would treat its own prior
+        // scratch copy as stale and pay a needless full re-copy.
+        let identity_after_again = compute_fingerprints(&FingerprintInput {
+            files: vec![temp.path().join("Cargo.toml")],
+            cargo_args: Vec::new(),
+            environment: BTreeMap::new(),
+            tool_versions: BTreeMap::new(),
+            coverage_options: BTreeMap::new(),
+        })
+        .unwrap()
+        .semantic;
+        assert_eq!(identity_after, identity_after_again);
     }
 
     #[test]

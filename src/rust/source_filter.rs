@@ -2,12 +2,13 @@ use std::fmt;
 use std::path::Path;
 
 use proc_macro2::LineColumn;
+use serde::{Deserialize, Serialize};
 use syn::parse::Parser;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{Attribute, Meta, punctuated::Punctuated};
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct SourceSpan {
     pub start_line: u32,
     pub start_col: u32,

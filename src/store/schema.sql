@@ -33,6 +33,30 @@ CREATE TABLE IF NOT EXISTS signal_elements (
   UNIQUE (campaign_id, family, canonical_key)
 );
 
+CREATE TABLE IF NOT EXISTS mutants (
+  campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+  mutant_id TEXT NOT NULL,
+  file TEXT NOT NULL,
+  start_line INTEGER NOT NULL,
+  start_col INTEGER NOT NULL,
+  end_line INTEGER NOT NULL,
+  end_col INTEGER NOT NULL,
+  genre TEXT NOT NULL,
+  diff TEXT NOT NULL,
+  PRIMARY KEY (campaign_id, mutant_id)
+);
+
+CREATE TABLE IF NOT EXISTS mutant_results (
+  campaign_id TEXT NOT NULL,
+  mutant_id TEXT NOT NULL,
+  test_key TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  PRIMARY KEY (campaign_id, mutant_id, test_key),
+  FOREIGN KEY (campaign_id, mutant_id) REFERENCES mutants(campaign_id, mutant_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS mutant_results_campaign ON mutant_results(campaign_id);
+
 CREATE INDEX IF NOT EXISTS observations_test_key ON observations(test_key);
 CREATE INDEX IF NOT EXISTS campaigns_fingerprint ON campaigns(fingerprint, updated_at);
 CREATE INDEX IF NOT EXISTS campaigns_history_lookup

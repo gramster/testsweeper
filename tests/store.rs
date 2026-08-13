@@ -6,7 +6,8 @@ use testsweeper::model::{
     SignalElementDescriptor, SignalFamily, TestKey, TestObservation,
 };
 use testsweeper::store::{
-    CampaignSeed, EnvironmentKey, FingerprintInput, RefreshMode, Store, compute_fingerprints,
+    CampaignSeed, EnvironmentKey, FingerprintInput, MutantOutcome, MutantRecord, RefreshMode,
+    Store, compute_fingerprints,
 };
 
 #[test]
@@ -57,6 +58,55 @@ fn complete_campaign_is_reused_until_refresh_forces_a_new_campaign() {
         .unwrap();
     assert_ne!(refreshed.id, first.id);
     assert_eq!(refreshed.status, CampaignStatus::InProgress);
+}
+
+#[test]
+fn mutant_results_resume_and_score_correctly() {
+    let temp = tempdir().unwrap();
+    let mut store = Store::open(temp.path().join("cache.sqlite")).unwrap();
+    let campaign = store
+        .begin_or_resume(&seed("sha256:first", "semantic-a"), RefreshMode::Reuse)
+        .unwrap();
+
+    let mutant = MutantRecord {
+        mutant_id: "src/lib.rs:2:5: replace foo -> bool with true".to_owned(),
+        file: "src/lib.rs".to_owned(),
+        span: testsweeper::rust::SourceSpan::new(2, 5, 4, 1),
+        genre: "FnValue".to_owned(),
+        diff: "--- a\n+++ b\n".to_owned(),
+    };
+    store.save_mutant(&campaign.id, &mutant).unwrap();
+    store.save_mutant(&campaign.id, &mutant).unwrap(); // idempotent, must not error or duplicate
+
+    let killer = test_key("crate::a");
+    let survivor = test_key("crate::b");
+    store
+        .save_mutant_result(
+            &campaign.id,
+            &mutant.mutant_id,
+            &killer,
+            MutantOutcome::Killed,
+        )
+        .unwrap();
+    store
+        .save_mutant_result(
+            &campaign.id,
+            &mutant.mutant_id,
+            &survivor,
+            MutantOutcome::Survived,
+        )
+        .unwrap();
+
+    let completed = store.completed_mutant_results(&campaign.id).unwrap();
+    assert_eq!(completed.len(), 2);
+    assert!(completed.contains(&(mutant.mutant_id.clone(), killer.clone())));
+    assert!(completed.contains(&(mutant.mutant_id.clone(), survivor.clone())));
+
+    let results = store.mutant_results(&campaign.id).unwrap();
+    assert_eq!(results.len(), 2);
+
+    let stored = store.stored_mutants(&campaign.id).unwrap();
+    assert_eq!(stored, vec![mutant]);
 }
 
 #[test]

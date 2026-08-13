@@ -13,10 +13,20 @@ pub enum ScratchError {
     ApplyFailed(String),
     #[error("failed to revert mutant diff:\n{0}")]
     RevertFailed(String),
+    #[error("invalid scratch workspace: {0}")]
+    InvalidScratchRoot(String),
 }
 
 impl ScratchWorkspace {
     pub fn prepare(source_root: &Path, scratch_root: &Path) -> Result<Self, ScratchError> {
+        if paths_overlap(source_root, scratch_root) {
+            return Err(ScratchError::InvalidScratchRoot(format!(
+                "scratch root must be a directory fully separate from the source root \
+                 (source: {}, scratch: {})",
+                source_root.display(),
+                scratch_root.display()
+            )));
+        }
         if scratch_root.exists() {
             std::fs::remove_dir_all(scratch_root)?;
         }
@@ -35,7 +45,9 @@ impl ScratchWorkspace {
         let sanitized = sanitize_diff_header(diff)?;
         let patch = diffy::Patch::from_str(&sanitized)
             .map_err(|error| ScratchError::ApplyFailed(error.to_string()))?;
-        let file_path = self.root.join(patch_target_path(diff)?);
+        let target = patch_target_path(diff)?;
+        let file_path =
+            resolve_within_root(&self.root, &target).map_err(ScratchError::ApplyFailed)?;
         let original = std::fs::read_to_string(&file_path)?;
         let patched = diffy::apply(&original, &patch)
             .map_err(|error| ScratchError::ApplyFailed(error.to_string()))?;
@@ -48,7 +60,9 @@ impl ScratchWorkspace {
         let sanitized = sanitize_diff_header(diff)?;
         let patch = diffy::Patch::from_str(&sanitized)
             .map_err(|error| ScratchError::RevertFailed(error.to_string()))?;
-        let file_path = self.root.join(patch_target_path(diff)?);
+        let target = patch_target_path(diff)?;
+        let file_path =
+            resolve_within_root(&self.root, &target).map_err(ScratchError::RevertFailed)?;
         let mutated = std::fs::read_to_string(&file_path)?;
         let original = diffy::apply(&mutated, &patch.reverse())
             .map_err(|error| ScratchError::RevertFailed(error.to_string()))?;
@@ -87,6 +101,48 @@ fn patch_target_path(diff: &str) -> Result<PathBuf, ScratchError> {
         })
 }
 
+/// Resolves `relative` against `root`, rejecting anything that could escape
+/// `root`. `PathBuf::join` silently *replaces* the base with an absolute
+/// joined path (`root.join("/etc/passwd") == "/etc/passwd"`), and a
+/// relative path with `..` components can walk back out of `root` even
+/// though it's nominally relative -- either would let `apply`/`revert`
+/// write outside the scratch copy, into the real source tree, if a diff's
+/// `--- ` header ever claimed such a path. This is the safety boundary
+/// that keeps that from being possible, regardless of what the diff says.
+fn resolve_within_root(root: &Path, relative: &Path) -> Result<PathBuf, String> {
+    if relative.is_absolute() {
+        return Err(format!(
+            "diff target path must be relative to the scratch root, got an absolute path: {}",
+            relative.display()
+        ));
+    }
+    if relative
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "diff target path must not contain '..' components: {}",
+            relative.display()
+        ));
+    }
+    Ok(root.join(relative))
+}
+
+/// True if `source_root` and `scratch_root` are the same directory, or one
+/// is nested inside the other. `prepare` copies from `source_root` and
+/// `remove_dir_all`s `scratch_root` before copying into it -- if the two
+/// overlapped, that `remove_dir_all` (or the copy itself) could destroy or
+/// corrupt the user's real source tree, which is the one thing this whole
+/// module exists to prevent. This is a lexical check on the paths as given
+/// (no symlink resolution), which is sufficient to catch the caller
+/// mistakes this guards against (e.g. accidentally passing the same path
+/// twice, or nesting the scratch dir under the workspace being copied).
+fn paths_overlap(source_root: &Path, scratch_root: &Path) -> bool {
+    source_root == scratch_root
+        || scratch_root.starts_with(source_root)
+        || source_root.starts_with(scratch_root)
+}
+
 /// cargo-mutants puts a human-readable description of the mutation (e.g.
 /// `replace classify -> &'static str with ""`) in the `+++` header line
 /// instead of a real file path. `diffy::Patch::from_str` parses that line
@@ -111,6 +167,10 @@ fn sanitize_diff_header(diff: &str) -> Result<String, ScratchError> {
     Ok(format!("{original_header}\n+++ {target}\n{rest}"))
 }
 
+/// Copies files and directories (only) from `source` into `dest`. Symlinks
+/// are intentionally skipped -- neither `is_dir()` nor `is_file()` matches
+/// them -- since this is a disposable build/test scratch copy, not a
+/// faithful clone of the workspace.
 fn copy_tree(source: &Path, dest: &Path) -> Result<(), ScratchError> {
     for entry in walkdir::WalkDir::new(source).min_depth(1) {
         let entry = entry.map_err(std::io::Error::from)?;
@@ -253,5 +313,130 @@ mod tests {
         scratch.revert(diff).unwrap();
         let reverted = std::fs::read_to_string(scratch.root.join("src/lib.rs")).unwrap();
         assert_eq!(reverted, original);
+    }
+
+    #[test]
+    fn prepare_rejects_a_scratch_root_that_is_the_same_as_the_source_root() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+
+        let error = ScratchWorkspace::prepare(source.path(), source.path()).unwrap_err();
+        assert!(matches!(error, ScratchError::InvalidScratchRoot(_)));
+
+        // The "source" must be completely untouched: prepare must bail out
+        // before doing anything destructive (like `remove_dir_all`).
+        assert!(source.path().join("Cargo.toml").is_file());
+    }
+
+    #[test]
+    fn prepare_rejects_a_scratch_root_nested_inside_the_source_root() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+
+        let nested_scratch = source.path().join("nested-scratch");
+        let error = ScratchWorkspace::prepare(source.path(), &nested_scratch).unwrap_err();
+        assert!(matches!(error, ScratchError::InvalidScratchRoot(_)));
+        assert!(!nested_scratch.exists());
+    }
+
+    #[test]
+    fn prepare_rejects_a_source_root_nested_inside_the_scratch_root() {
+        let scratch_parent = tempfile::tempdir().unwrap();
+        let nested_source = scratch_parent.path().join("nested-source");
+        std::fs::create_dir_all(&nested_source).unwrap();
+        std::fs::write(nested_source.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+
+        let error = ScratchWorkspace::prepare(&nested_source, scratch_parent.path()).unwrap_err();
+        assert!(matches!(error, ScratchError::InvalidScratchRoot(_)));
+        // The "source" (an ancestor's-eye-view: scratch_parent contains it)
+        // must survive -- prepare must not have called remove_dir_all on
+        // scratch_parent, which would have deleted nested_source too.
+        assert!(nested_source.join("Cargo.toml").is_file());
+    }
+
+    #[test]
+    fn apply_rejects_a_diff_targeting_an_absolute_path_outside_the_scratch_root() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        std::fs::create_dir_all(source.path().join("src")).unwrap();
+        std::fs::write(source.path().join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+
+        // A canary file outside the scratch root that a path-traversal bug
+        // could otherwise overwrite.
+        let canary_dir = tempfile::tempdir().unwrap();
+        let canary = canary_dir.path().join("canary.txt");
+        std::fs::write(&canary, "untouched\n").unwrap();
+
+        let scratch_parent = tempfile::tempdir().unwrap();
+        let scratch =
+            ScratchWorkspace::prepare(source.path(), &scratch_parent.path().join("scratch"))
+                .unwrap();
+
+        let malicious_diff = format!(
+            "--- {}\n+++ {}\n@@ -1 +1 @@\n-untouched\n+pwned\n",
+            canary.display(),
+            canary.display()
+        );
+
+        let error = scratch.apply(&malicious_diff).unwrap_err();
+        assert!(matches!(error, ScratchError::ApplyFailed(_)));
+        assert_eq!(std::fs::read_to_string(&canary).unwrap(), "untouched\n");
+    }
+
+    #[test]
+    fn apply_rejects_a_diff_targeting_a_path_with_parent_dir_components() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        std::fs::create_dir_all(source.path().join("src")).unwrap();
+        std::fs::write(source.path().join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+
+        let scratch_parent = tempfile::tempdir().unwrap();
+        // A sibling file next to the scratch root that "../escape.txt"
+        // would resolve to, if the traversal weren't rejected.
+        let escape_target = scratch_parent.path().join("escape.txt");
+        std::fs::write(&escape_target, "untouched\n").unwrap();
+
+        let scratch =
+            ScratchWorkspace::prepare(source.path(), &scratch_parent.path().join("scratch"))
+                .unwrap();
+
+        let malicious_diff =
+            "--- ../escape.txt\n+++ ../escape.txt\n@@ -1 +1 @@\n-untouched\n+pwned\n";
+
+        let error = scratch.apply(malicious_diff).unwrap_err();
+        assert!(matches!(error, ScratchError::ApplyFailed(_)));
+        assert_eq!(
+            std::fs::read_to_string(&escape_target).unwrap(),
+            "untouched\n"
+        );
+    }
+
+    #[test]
+    fn revert_rejects_a_diff_targeting_an_absolute_path_outside_the_scratch_root() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+
+        let canary_dir = tempfile::tempdir().unwrap();
+        let canary = canary_dir.path().join("canary.txt");
+        // Pretend this is already "mutated" content, so that a
+        // (guard-less) reverse-apply of the diff below would cleanly
+        // succeed in restoring "untouched" -- if the guard didn't stop it
+        // first.
+        std::fs::write(&canary, "pwned\n").unwrap();
+
+        let scratch_parent = tempfile::tempdir().unwrap();
+        let scratch =
+            ScratchWorkspace::prepare(source.path(), &scratch_parent.path().join("scratch"))
+                .unwrap();
+
+        let malicious_diff = format!(
+            "--- {}\n+++ {}\n@@ -1 +1 @@\n-untouched\n+pwned\n",
+            canary.display(),
+            canary.display()
+        );
+
+        let error = scratch.revert(&malicious_diff).unwrap_err();
+        assert!(matches!(error, ScratchError::RevertFailed(_)));
+        assert_eq!(std::fs::read_to_string(&canary).unwrap(), "pwned\n");
     }
 }

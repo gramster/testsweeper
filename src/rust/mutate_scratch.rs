@@ -63,10 +63,26 @@ impl ScratchWorkspace {
         let target = patch_target_path(diff)?;
         let file_path =
             resolve_within_root(&self.root, &target).map_err(ScratchError::RevertFailed)?;
-        let mutated = std::fs::read_to_string(&file_path)?;
-        let original = diffy::apply(&mutated, &patch.reverse())
-            .map_err(|error| ScratchError::RevertFailed(error.to_string()))?;
-        std::fs::write(&file_path, original)?;
+        let current = std::fs::read_to_string(&file_path)?;
+        match diffy::apply(&current, &patch.reverse()) {
+            Ok(original) => std::fs::write(&file_path, original)?,
+            Err(reverse_error) => {
+                // A crash between apply()'s marker-write and file-write, or
+                // between revert()'s own file-write and marker-delete, can
+                // leave the marker pointing at a diff whose target file is
+                // already at its original (pre-mutation) content. Reversing
+                // an already-reverted diff fails the hunk-context check
+                // above; before treating that as a real error, check
+                // whether *forward*-applying the same patch against the
+                // current content would succeed -- if it would, the file is
+                // already original (that's the state a forward apply
+                // expects to start from), so recovering here is a no-op,
+                // not a failure.
+                if diffy::apply(&current, &patch).is_err() {
+                    return Err(ScratchError::RevertFailed(reverse_error.to_string()));
+                }
+            }
+        }
         let marker = self.marker_path();
         if marker.exists() {
             std::fs::remove_file(marker)?;
@@ -310,6 +326,63 @@ mod tests {
         assert_eq!(recovered, original);
     }
 
+    #[test]
+    fn recover_if_dirty_is_idempotent_when_the_file_was_already_reverted_before_the_crash() {
+        // Simulates a crash between revert()'s file-write and marker-delete:
+        // the file is already back to original, but the marker was never
+        // cleared. A resumed run's recover_if_dirty must not error trying
+        // to reverse-apply an already-reverted diff.
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        std::fs::create_dir_all(source.path().join("src")).unwrap();
+        let original = "pub fn x() -> bool { true }\n";
+        std::fs::write(source.path().join("src/lib.rs"), original).unwrap();
+
+        let scratch_parent = tempfile::tempdir().unwrap();
+        let scratch =
+            ScratchWorkspace::prepare(source.path(), &scratch_parent.path().join("scratch"))
+                .unwrap();
+        let diff = "--- src/lib.rs\n+++ src/lib.rs\n@@ -1 +1 @@\n-pub fn x() -> bool { true }\n+pub fn x() -> bool { false }\n";
+
+        // Manually reproduce the crash window: write the marker (as apply()
+        // would) but leave the file at its original content, as if apply()
+        // crashed before its own file-write, or as if a prior revert()
+        // crashed after restoring the file but before clearing the marker.
+        std::fs::write(scratch.root.join(".testsweeper-mutate-applied"), diff).unwrap();
+
+        let resumed = ScratchWorkspace {
+            root: scratch.root.clone(),
+        };
+        resumed.recover_if_dirty().unwrap();
+
+        let recovered = std::fs::read_to_string(scratch.root.join("src/lib.rs")).unwrap();
+        assert_eq!(recovered, original);
+        assert!(!scratch.root.join(".testsweeper-mutate-applied").exists());
+    }
+
+    #[test]
+    fn revert_is_idempotent_when_called_twice_on_the_same_applied_diff() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        std::fs::create_dir_all(source.path().join("src")).unwrap();
+        let original = "pub fn x() -> bool { true }\n";
+        std::fs::write(source.path().join("src/lib.rs"), original).unwrap();
+
+        let scratch_parent = tempfile::tempdir().unwrap();
+        let scratch =
+            ScratchWorkspace::prepare(source.path(), &scratch_parent.path().join("scratch"))
+                .unwrap();
+        let diff = "--- src/lib.rs\n+++ src/lib.rs\n@@ -1 +1 @@\n-pub fn x() -> bool { true }\n+pub fn x() -> bool { false }\n";
+
+        scratch.apply(diff).unwrap();
+        scratch.revert(diff).unwrap();
+        // A second revert on an already-reverted file must not error.
+        scratch.revert(diff).unwrap();
+
+        let recovered = std::fs::read_to_string(scratch.root.join("src/lib.rs")).unwrap();
+        assert_eq!(recovered, original);
+    }
+
     /// Regression test for the real diff header format cargo-mutants emits
     /// (`--- src/lib.rs\n+++ replace ... with ...`), captured in the Task 4
     /// fixture. Confirms `patch_target_path` and `diffy` handle the real
@@ -385,7 +458,11 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let real_source = tempfile::tempdir().unwrap();
-        std::fs::write(real_source.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        std::fs::write(
+            real_source.path().join("Cargo.toml"),
+            "[package]\nname=\"x\"\n",
+        )
+        .unwrap();
 
         // A symlink pointing at the real source directory: lexically
         // unrelated to real_source.path(), but the same directory once

@@ -47,15 +47,35 @@ pub enum MutateRunError {
 /// kill would silently credit every candidate test for a broken harness.
 const NEXTEST_TEST_RUN_FAILED: i32 = 100;
 
-/// Upper bound on a single candidate's run against one mutant build. A
+/// Nextest's own per-test slow-timeout, written into the generated
+/// `[profile.testsweeper]` config (see `write_one_test_tool_config`). A
 /// mutation is an arbitrary small change to the source -- turning a loop's
 /// exit condition into something that's never true is exactly the kind of
 /// change mutation testing exists to try, and a test that exercises that
-/// code would otherwise hang forever with nothing to stop it. A test that
-/// doesn't finish in this long is treated as killed (see the call site):
-/// hanging is itself an observable difference from the original, terminating
-/// behavior, so the mutant did not survive undetected.
-const CANDIDATE_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// code would otherwise hang forever with nothing to stop it.
+///
+/// This is deliberately nextest's own timeout, not just `run_with_timeout`
+/// below: `cargo nextest run` spawns the actual test binary as its own
+/// child, one process level below the `cargo` process `SystemRunner` spawns
+/// directly. Killing only the direct child (what `run_with_timeout` can see)
+/// leaves that grandchild running as an orphan, still spinning -- trading a
+/// visible hang for an invisible, permanent CPU leak. Nextest manages its
+/// own child correctly and terminates it outright once this period elapses
+/// (`terminate-after = 1`), which is both the reliable fix and, since
+/// nextest's own clock starts when the test itself starts (not the earlier
+/// cargo/nextest build-and-list overhead this profile also pays), the more
+/// accurate one.
+const NEXTEST_SLOW_TIMEOUT_SECS: u64 = 45;
+
+/// Backstop for `runner.run_with_timeout` around the whole `cargo nextest
+/// run` invocation, in case nextest's own `terminate-after` above doesn't
+/// fire (nextest itself wedged, not the test) -- set comfortably above
+/// `NEXTEST_SLOW_TIMEOUT_SECS` so nextest's own termination is what normally
+/// resolves a hang. A test that doesn't finish in this long either way is
+/// treated as killed (see the call site): hanging is itself an observable
+/// difference from the original, terminating behavior, so the mutant did not
+/// survive undetected.
+const CANDIDATE_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// Nextest tool-config namespace used for `--tool-config-file`. Duplicated
 /// from `collector.rs`/`baseline.rs` (see the note above `write_one_test_tool_config`).
@@ -167,6 +187,7 @@ fn write_one_test_tool_config(path: &Path, junit_path: &Path) -> Result<(), std:
             "[profile.{TOOL_PROFILE}]\n\
 fail-fast = false\n\
 retries = 0\n\
+slow-timeout = {{ period = \"{NEXTEST_SLOW_TIMEOUT_SECS}s\", terminate-after = 1 }}\n\
 \n\
 [profile.{TOOL_PROFILE}.junit]\n\
 path = {}\n\
@@ -302,6 +323,7 @@ mod tests {
         harness_error_tests: Vec<String>, // test names whose run exits 101 (could not run)
         timing_out_tests: Vec<String>, // test names that should simulate a hang
         calls: Mutex<Vec<Vec<String>>>,
+        run_with_timeout_calls: Mutex<Vec<std::time::Duration>>,
     }
 
     impl FakeRunner {
@@ -313,11 +335,25 @@ mod tests {
                 harness_error_tests: Vec::new(),
                 timing_out_tests: Vec::new(),
                 calls: Mutex::new(Vec::new()),
+                run_with_timeout_calls: Mutex::new(Vec::new()),
             }
         }
     }
 
     impl CommandRunner for FakeRunner {
+        fn run_with_timeout(
+            &self,
+            spec: &CommandSpec,
+            timeout: std::time::Duration,
+        ) -> Result<CommandOutput, ProcessError> {
+            // Overridden (not left as the trait's default passthrough to
+            // `run`) so tests can assert the call site actually goes through
+            // the bounded path -- the default would make this test pass even
+            // if `run_mutant` were reverted to plain `runner.run(...)`.
+            self.run_with_timeout_calls.lock().unwrap().push(timeout);
+            self.run(spec)
+        }
+
         fn run(&self, spec: &CommandSpec) -> Result<CommandOutput, ProcessError> {
             let args = spec
                 .args
@@ -454,6 +490,30 @@ mod tests {
     }
 
     #[test]
+    fn generated_tool_config_terminates_a_hanging_test_via_nextest_itself() {
+        // A killed direct child (the `cargo` process run_with_timeout can
+        // see) leaves a hung *test binary* running -- it's nextest's own
+        // grandchild, one process level further down, and nextest is the
+        // only thing that can reach it correctly. slow-timeout with
+        // terminate-after is what actually closes that gap; assert it's
+        // really in the generated config, not just documented in a comment.
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join("some_test.toml");
+        let junit_path = temp.path().join("some_test-junit.xml");
+
+        write_one_test_tool_config(&config_path, &junit_path).unwrap();
+        let contents = std::fs::read_to_string(&config_path).unwrap();
+
+        assert!(
+            contents.contains(&format!(
+                "slow-timeout = {{ period = \"{NEXTEST_SLOW_TIMEOUT_SECS}s\", terminate-after = 1 }}"
+            )),
+            "generated tool config must set slow-timeout/terminate-after so nextest \
+             terminates a hung test itself, not just the outer cargo process: {contents}"
+        );
+    }
+
+    #[test]
     fn every_candidate_is_tested_not_just_until_the_first_kill() {
         let (_source_temp, scratch_temp, scratch) = prepare_scratch();
 
@@ -526,6 +586,18 @@ mod tests {
             std::fs::read_to_string(scratch.root.join("src/lib.rs")).unwrap(),
             "x\n"
         );
+
+        // Pins the call site itself, not just the outcome mapping: this must
+        // fail if run_mutant is ever changed back to plain `runner.run(...)`,
+        // since the default `run_with_timeout` would otherwise make this
+        // test pass for the wrong reason.
+        let timeout_calls = runner.run_with_timeout_calls.lock().unwrap();
+        assert_eq!(
+            timeout_calls.len(),
+            candidates.len(),
+            "every candidate must go through run_with_timeout, not run"
+        );
+        assert!(timeout_calls.iter().all(|&t| t == CANDIDATE_TEST_TIMEOUT));
     }
 
     #[test]

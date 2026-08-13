@@ -121,7 +121,13 @@ impl CommandRunner for SystemRunner {
         let command = spec.display();
         let (mut child, stdout_handle, stderr_handle) = spawn_with_captures(spec, &command)?;
 
-        let deadline = std::time::Instant::now() + timeout;
+        // Instant::add panics on overflow, and this is a public trait method
+        // a future caller could reach with an unreasonably large timeout.
+        // Clamping to a day is generous for anything this method is actually
+        // for (bounding a single subprocess call) and is small enough that
+        // adding it to `Instant::now()` cannot itself overflow.
+        let clamped_timeout = timeout.min(std::time::Duration::from_secs(24 * 60 * 60));
+        let deadline = std::time::Instant::now() + clamped_timeout;
         let status = loop {
             if let Some(status) = child.try_wait().map_err(|source| ProcessError::Wait {
                 command: command.clone(),

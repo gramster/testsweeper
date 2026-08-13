@@ -61,6 +61,8 @@ pub fn single_test_command(
     let mut args = vec![
         "nextest".to_owned(),
         "run".to_owned(),
+        "--profile".to_owned(),
+        TOOL_PROFILE.to_owned(),
         "--no-fail-fast".to_owned(),
         "--tool-config-file".to_owned(),
         format!("{TOOL_NAME}:{}", tool_config_path.display()),
@@ -334,6 +336,40 @@ mod tests {
             ScratchWorkspace::prepare(source_temp.path(), &scratch_temp.path().join("scratch"))
                 .unwrap();
         (source_temp, scratch_temp, scratch)
+    }
+
+    #[test]
+    fn single_test_command_selects_the_testsweeper_profile() {
+        // The tool config written by `write_one_test_tool_config` defines a
+        // `[profile.testsweeper]` section; without `--profile testsweeper`
+        // nextest runs under its default profile instead and the tool
+        // config's settings (retries, junit path, report-skipped) are never
+        // applied. `FakeRunner`-based tests only check exit codes, so they
+        // can't catch this regression -- assert directly on the constructed
+        // args instead.
+        let spec = single_test_command(
+            Path::new("/scratch"),
+            &[],
+            Path::new("/scratch/config/some_test.toml"),
+            &discovered("some_test"),
+        );
+        let args = spec
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+
+        let profile_flag_index = args
+            .iter()
+            .position(|a| a == "--profile")
+            .expect("single_test_command must pass --profile");
+        assert_eq!(
+            args.get(profile_flag_index + 1).map(String::as_str),
+            Some(TOOL_PROFILE),
+            "single_test_command must select the testsweeper profile defined by \
+             write_one_test_tool_config, matching collector.rs's \
+             nextest_run_command/validation_nextest_command pattern"
+        );
     }
 
     #[test]

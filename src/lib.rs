@@ -77,6 +77,13 @@ fn run_with_signal_handler(
                 summary.mutants_dropped_by_budget,
                 summary.mutants_unviable
             );
+            if summary.pairs_not_discovered > 0 {
+                eprintln!(
+                    "warning: {} (mutant, test) pairs were skipped because their tests were not \
+                     in this run's discovery catalog; their quality scores are incomplete",
+                    summary.pairs_not_discovered
+                );
+            }
             Ok(())
         }
         Command::Report { campaign } => {

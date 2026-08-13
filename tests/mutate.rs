@@ -45,6 +45,16 @@ fn mutate_scores_and_reorders_the_ambiguous_middle() {
         "mutate prints a summary line: {summary}"
     );
 
+    // The real source tree must be byte-identical: every apply/revert happens
+    // in the scratch copy, never here.
+    for relative in ["Cargo.toml", "src/lib.rs", "tests/integration.rs"] {
+        assert_eq!(
+            std::fs::read(workspace.join(relative)).unwrap(),
+            std::fs::read(fixture_source().join(relative)).unwrap(),
+            "mutate must not modify {relative} in the real workspace"
+        );
+    }
+
     let store = Store::open(work_dir.join("cache.sqlite")).unwrap();
     let campaign_id = store.latest_campaign_id().unwrap().unwrap();
     let mutants = store.stored_mutants(&campaign_id).unwrap();
@@ -115,8 +125,12 @@ fn mutate_scores_and_reorders_the_ambiguous_middle() {
     );
 }
 
+fn fixture_source() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspace")
+}
+
 fn copy_fixture_workspace(destination: &std::path::Path) {
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspace");
+    let source = fixture_source();
     let _ = std::fs::remove_dir_all(destination);
     std::fs::create_dir_all(destination.join("src")).unwrap();
     std::fs::create_dir_all(destination.join("tests")).unwrap();

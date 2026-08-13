@@ -37,8 +37,64 @@ impl ScratchWorkspace {
         })
     }
 
+    /// Reuses an existing scratch copy that was prepared from the same
+    /// sources, or prepares a fresh one.
+    ///
+    /// `prepare` always wipes and re-copies, which throws away the scratch
+    /// copy's own `target/` directory: every `mutate` invocation would pay a
+    /// full cold rebuild, and -- worse -- the wipe destroys the very marker
+    /// file `recover_if_dirty` exists to find, so an interrupted run's
+    /// crash-recovery path could never actually fire. Reusing the copy keeps
+    /// build caches warm across invocations and gives `recover_if_dirty`
+    /// something to recover.
+    ///
+    /// Reuse is only safe while the copy still matches the sources the
+    /// mutants' diffs were generated from, so the copy records an `identity`
+    /// (the caller passes the campaign fingerprint, which by construction
+    /// changes whenever the sources or environment do). A copy whose recorded
+    /// identity differs -- or that has none, e.g. one left by an older
+    /// version -- is discarded and re-copied.
+    pub fn prepare_or_reuse(
+        source_root: &Path,
+        scratch_root: &Path,
+        identity: &str,
+    ) -> Result<Self, ScratchError> {
+        // Checked here too, not only inside `prepare`: the reuse path below
+        // never calls `prepare`, and it applies and reverts diffs under
+        // `scratch_root`. If that overlapped the source root, this function
+        // would be editing the user's real tree.
+        if paths_overlap(source_root, scratch_root) {
+            return Err(ScratchError::InvalidScratchRoot(format!(
+                "scratch root must be a directory fully separate from the source root \
+                 (source: {}, scratch: {})",
+                source_root.display(),
+                scratch_root.display()
+            )));
+        }
+        let existing = Self {
+            root: scratch_root.to_path_buf(),
+        };
+        if scratch_root.is_dir()
+            && std::fs::read_to_string(existing.identity_path())
+                .ok()
+                .as_deref()
+                == Some(identity)
+        {
+            // An interrupted previous run may have left a mutant applied.
+            existing.recover_if_dirty()?;
+            return Ok(existing);
+        }
+        let prepared = Self::prepare(source_root, scratch_root)?;
+        std::fs::write(prepared.identity_path(), identity)?;
+        Ok(prepared)
+    }
+
     fn marker_path(&self) -> PathBuf {
         self.root.join(".testsweeper-mutate-applied")
+    }
+
+    fn identity_path(&self) -> PathBuf {
+        self.root.join(".testsweeper-mutate-source")
     }
 
     pub fn apply(&self, diff: &str) -> Result<(), ScratchError> {
@@ -262,6 +318,79 @@ mod tests {
         assert!(scratch.root.join("Cargo.toml").is_file());
         assert!(scratch.root.join("src/lib.rs").is_file());
         assert!(!scratch.root.join("target/debug/junk").exists());
+    }
+
+    #[test]
+    fn prepare_or_reuse_keeps_an_existing_copy_and_recovers_a_leftover_mutation() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        std::fs::create_dir_all(source.path().join("src")).unwrap();
+        let original = "pub fn x() -> bool { true }\n";
+        std::fs::write(source.path().join("src/lib.rs"), original).unwrap();
+        let scratch_parent = tempfile::tempdir().unwrap();
+        let scratch_root = scratch_parent.path().join("scratch");
+        let first =
+            ScratchWorkspace::prepare_or_reuse(source.path(), &scratch_root, "campaign-a").unwrap();
+        // Stand in for the scratch copy's build cache, and for a run that was
+        // interrupted with a mutant still applied.
+        std::fs::create_dir_all(first.root.join("target/debug")).unwrap();
+        std::fs::write(first.root.join("target/debug/cached"), "warm").unwrap();
+        let diff = "--- src/lib.rs\n+++ src/lib.rs\n@@ -1 +1 @@\n-pub fn x() -> bool { true }\n+pub fn x() -> bool { false }\n";
+        first.apply(diff).unwrap();
+
+        let reused =
+            ScratchWorkspace::prepare_or_reuse(source.path(), &scratch_root, "campaign-a").unwrap();
+
+        assert!(
+            reused.root.join("target/debug/cached").is_file(),
+            "an existing copy for the same sources must be reused, keeping its build cache warm"
+        );
+        assert_eq!(
+            std::fs::read_to_string(reused.root.join("src/lib.rs")).unwrap(),
+            original,
+            "a mutant left applied by an interrupted run must be reverted on reuse"
+        );
+        assert!(!reused.root.join(".testsweeper-mutate-applied").exists());
+    }
+
+    #[test]
+    fn prepare_or_reuse_recopies_when_the_recorded_identity_differs() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        std::fs::create_dir_all(source.path().join("src")).unwrap();
+        std::fs::write(source.path().join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+        let scratch_parent = tempfile::tempdir().unwrap();
+        let scratch_root = scratch_parent.path().join("scratch");
+        let first =
+            ScratchWorkspace::prepare_or_reuse(source.path(), &scratch_root, "campaign-a").unwrap();
+        std::fs::write(first.root.join("stale"), "from the old sources").unwrap();
+
+        // A different campaign fingerprint means different sources, so the
+        // stored mutants' diffs would not apply to the old copy.
+        let refreshed =
+            ScratchWorkspace::prepare_or_reuse(source.path(), &scratch_root, "campaign-b").unwrap();
+
+        assert!(!refreshed.root.join("stale").exists());
+        assert!(refreshed.root.join("src/lib.rs").is_file());
+    }
+
+    #[test]
+    fn prepare_or_reuse_rejects_a_scratch_root_overlapping_the_source_root() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+
+        let error = ScratchWorkspace::prepare_or_reuse(
+            source.path(),
+            &source.path().join("nested-scratch"),
+            "campaign-a",
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(error, ScratchError::InvalidScratchRoot(_)),
+            "the reuse path must apply the same overlap guard as prepare, got {error:?}"
+        );
+        assert!(source.path().join("Cargo.toml").is_file());
     }
 
     #[test]

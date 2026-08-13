@@ -96,10 +96,14 @@ mod tests {
 
         assert!(!mutants.is_empty());
         let first = &mutants[0];
-        assert!(first.mutant_id.contains(&first.file));
-        assert!(!first.diff.is_empty());
-        assert!(first.span.start_line > 0);
-        assert!(!first.genre.is_empty());
+        assert_eq!(
+            first.mutant_id,
+            "src/lib.rs:2:5: replace classify -> &'static str with \"\""
+        );
+        assert_eq!(first.file, "src/lib.rs");
+        assert_eq!(first.genre, "FnValue");
+        assert_eq!(first.span, SourceSpan::new(2, 5, 8, 6));
+        assert!(first.diff.contains("+++ replace classify"));
     }
 
     #[test]

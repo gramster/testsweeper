@@ -47,6 +47,16 @@ pub enum MutateRunError {
 /// kill would silently credit every candidate test for a broken harness.
 const NEXTEST_TEST_RUN_FAILED: i32 = 100;
 
+/// Upper bound on a single candidate's run against one mutant build. A
+/// mutation is an arbitrary small change to the source -- turning a loop's
+/// exit condition into something that's never true is exactly the kind of
+/// change mutation testing exists to try, and a test that exercises that
+/// code would otherwise hang forever with nothing to stop it. A test that
+/// doesn't finish in this long is treated as killed (see the call site):
+/// hanging is itself an observable difference from the original, terminating
+/// behavior, so the mutant did not survive undetected.
+const CANDIDATE_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Nextest tool-config namespace used for `--tool-config-file`. Duplicated
 /// from `collector.rs`/`baseline.rs` (see the note above `write_one_test_tool_config`).
 const TOOL_NAME: &str = "testsweeper";
@@ -233,23 +243,26 @@ pub fn run_mutant(
                     source,
                 }
             })?;
-            let output = runner.run(&single_test_command(
-                &scratch.root,
-                cargo_args,
-                &tool_config_path,
-                test,
-            ))?;
-            let outcome = match output.status {
-                0 => MutantOutcome::Survived,
-                NEXTEST_TEST_RUN_FAILED => MutantOutcome::Killed,
-                status => {
+            let run = runner.run_with_timeout(
+                &single_test_command(&scratch.root, cargo_args, &tool_config_path, test),
+                CANDIDATE_TEST_TIMEOUT,
+            );
+            let outcome = match run {
+                Ok(output) if output.status == 0 => MutantOutcome::Survived,
+                Ok(output) if output.status == NEXTEST_TEST_RUN_FAILED => MutantOutcome::Killed,
+                // Hanging is itself an observable difference from the
+                // original code's (terminating, in reasonable time)
+                // behavior, so this candidate caught the mutant.
+                Err(ProcessError::TimedOut { .. }) => MutantOutcome::Killed,
+                Ok(output) => {
                     return Err(MutateRunError::TestRunFailed {
                         mutant_id: mutant.mutant_id.clone(),
                         test: test.key.name.clone(),
-                        status,
+                        status: output.status,
                         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
                     });
                 }
+                Err(error) => return Err(error.into()),
             };
             results.push((test.key.clone(), outcome));
         }
@@ -287,6 +300,7 @@ mod tests {
         failing_tests: Vec<String>, // test names that should "fail" (mutant killed)
         erroring_tests: Vec<String>, // test names whose run should return a ProcessError
         harness_error_tests: Vec<String>, // test names whose run exits 101 (could not run)
+        timing_out_tests: Vec<String>, // test names that should simulate a hang
         calls: Mutex<Vec<Vec<String>>>,
     }
 
@@ -297,6 +311,7 @@ mod tests {
                 failing_tests,
                 erroring_tests: Vec::new(),
                 harness_error_tests: Vec::new(),
+                timing_out_tests: Vec::new(),
                 calls: Mutex::new(Vec::new()),
             }
         }
@@ -332,6 +347,12 @@ mod tests {
                 return Err(ProcessError::Spawn {
                     command: "cargo nextest run".to_owned(),
                     source: std::io::Error::other("simulated spawn failure"),
+                });
+            }
+            if test_name.is_some_and(|name| self.timing_out_tests.contains(name)) {
+                return Err(ProcessError::TimedOut {
+                    command: "cargo nextest run".to_owned(),
+                    timeout: CANDIDATE_TEST_TIMEOUT,
                 });
             }
             let killed = test_name.is_some_and(|name| self.failing_tests.contains(name));
@@ -459,6 +480,48 @@ mod tests {
         assert!(results.contains(&(discovered("does_not_kill_it").key, MutantOutcome::Survived)));
 
         // The scratch copy must be clean (mutation reverted) once run_mutant returns.
+        assert_eq!(
+            std::fs::read_to_string(scratch.root.join("src/lib.rs")).unwrap(),
+            "x\n"
+        );
+    }
+
+    #[test]
+    fn a_candidate_that_times_out_is_scored_as_killed_not_a_hard_error() {
+        // A mutation can turn a previously-terminating test into one that
+        // hangs forever (e.g. breaking a loop's exit condition) -- without
+        // this, one such mutant would block the whole mutate run
+        // indefinitely. Hanging is itself an observable behavioral
+        // difference, so it counts as a kill, not a harness failure, and
+        // (critically) it must not abort the loop over the remaining
+        // candidates.
+        let (_source_temp, scratch_temp, scratch) = prepare_scratch();
+
+        let mut runner = FakeRunner::new(true, Vec::new());
+        runner.timing_out_tests = vec!["hangs_forever".to_owned()];
+        let candidates = vec![discovered("hangs_forever"), discovered("finishes_fine")];
+        let tool_config_dir = scratch_temp.path().join("config");
+
+        let results = run_mutant(
+            &runner,
+            &scratch,
+            &a_mutant(),
+            &candidates,
+            &[],
+            &tool_config_dir,
+        )
+        .unwrap();
+
+        assert_eq!(
+            results.len(),
+            2,
+            "a timed-out candidate must not stop the remaining candidates from running"
+        );
+        assert!(results.contains(&(discovered("hangs_forever").key, MutantOutcome::Killed)));
+        assert!(results.contains(&(discovered("finishes_fine").key, MutantOutcome::Survived)));
+
+        // The scratch copy must still be reverted even though this mutant's
+        // run included a simulated timeout.
         assert_eq!(
             std::fs::read_to_string(scratch.root.join("src/lib.rs")).unwrap(),
             "x\n"

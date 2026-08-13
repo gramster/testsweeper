@@ -212,7 +212,7 @@ fn find_test<'a>(input: &'a OptimizationInput, key: &TestKey) -> &'a Optimizatio
         .expect("selected key must exist in optimizer input")
 }
 
-pub fn preferred_test_order(
+pub(super) fn preferred_test_order(
     left: &OptimizationTest,
     right: &OptimizationTest,
 ) -> std::cmp::Ordering {

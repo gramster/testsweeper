@@ -1,0 +1,162 @@
+[
+  {
+    "diff": "--- src/lib.rs\n+++ replace classify -> &'static str with \"\"\n@@ -1,16 +1,10 @@\n pub fn classify(value: u8) -> &'static str {\n-    if value == 0 {\n-        \"zero\"\n-    } else if value.is_multiple_of(2) {\n-        \"even\"\n-    } else {\n-        \"odd\"\n-    }\n+    \"\" /* ~ changed by cargo-mutants ~ */\n }\n \n pub fn inline_branch(flag: bool) -> u8 {\n     if flag { 1 } else { 2 }\n }\n \n #[cfg(test)]\n mod tests {\n",
+    "file": "src/lib.rs",
+    "function": {
+      "function_name": "classify",
+      "return_type": "-> &'static str",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 9
+        },
+        "start": {
+          "column": 1,
+          "line": 1
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "src/lib.rs:2:5: replace classify -> &'static str with \"\"",
+    "package": "testsweeper-fixture",
+    "replacement": "\"\"",
+    "span": {
+      "end": {
+        "column": 6,
+        "line": 8
+      },
+      "start": {
+        "column": 5,
+        "line": 2
+      }
+    }
+  },
+  {
+    "diff": "--- src/lib.rs\n+++ replace classify -> &'static str with \"xyzzy\"\n@@ -1,16 +1,10 @@\n pub fn classify(value: u8) -> &'static str {\n-    if value == 0 {\n-        \"zero\"\n-    } else if value.is_multiple_of(2) {\n-        \"even\"\n-    } else {\n-        \"odd\"\n-    }\n+    \"xyzzy\" /* ~ changed by cargo-mutants ~ */\n }\n \n pub fn inline_branch(flag: bool) -> u8 {\n     if flag { 1 } else { 2 }\n }\n \n #[cfg(test)]\n mod tests {\n",
+    "file": "src/lib.rs",
+    "function": {
+      "function_name": "classify",
+      "return_type": "-> &'static str",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 9
+        },
+        "start": {
+          "column": 1,
+          "line": 1
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "src/lib.rs:2:5: replace classify -> &'static str with \"xyzzy\"",
+    "package": "testsweeper-fixture",
+    "replacement": "\"xyzzy\"",
+    "span": {
+      "end": {
+        "column": 6,
+        "line": 8
+      },
+      "start": {
+        "column": 5,
+        "line": 2
+      }
+    }
+  },
+  {
+    "diff": "--- src/lib.rs\n+++ replace == with != in classify\n@@ -1,10 +1,10 @@\n pub fn classify(value: u8) -> &'static str {\n-    if value == 0 {\n+    if value != /* ~ changed by cargo-mutants ~ */ 0 {\n         \"zero\"\n     } else if value.is_multiple_of(2) {\n         \"even\"\n     } else {\n         \"odd\"\n     }\n }\n \n",
+    "file": "src/lib.rs",
+    "function": {
+      "function_name": "classify",
+      "return_type": "-> &'static str",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 9
+        },
+        "start": {
+          "column": 1,
+          "line": 1
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "src/lib.rs:2:14: replace == with != in classify",
+    "package": "testsweeper-fixture",
+    "replacement": "!=",
+    "span": {
+      "end": {
+        "column": 16,
+        "line": 2
+      },
+      "start": {
+        "column": 14,
+        "line": 2
+      }
+    }
+  },
+  {
+    "diff": "--- src/lib.rs\n+++ replace inline_branch -> u8 with 0\n@@ -4,17 +4,17 @@\n     } else if value.is_multiple_of(2) {\n         \"even\"\n     } else {\n         \"odd\"\n     }\n }\n \n pub fn inline_branch(flag: bool) -> u8 {\n-    if flag { 1 } else { 2 }\n+    0 /* ~ changed by cargo-mutants ~ */\n }\n \n #[cfg(test)]\n mod tests {\n     use super::{classify, inline_branch};\n \n     #[test]\n     fn overlapping_zero_test() {\n",
+    "file": "src/lib.rs",
+    "function": {
+      "function_name": "inline_branch",
+      "return_type": "-> u8",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 13
+        },
+        "start": {
+          "column": 1,
+          "line": 11
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "src/lib.rs:12:5: replace inline_branch -> u8 with 0",
+    "package": "testsweeper-fixture",
+    "replacement": "0",
+    "span": {
+      "end": {
+        "column": 29,
+        "line": 12
+      },
+      "start": {
+        "column": 5,
+        "line": 12
+      }
+    }
+  },
+  {
+    "diff": "--- src/lib.rs\n+++ replace inline_branch -> u8 with 1\n@@ -4,17 +4,17 @@\n     } else if value.is_multiple_of(2) {\n         \"even\"\n     } else {\n         \"odd\"\n     }\n }\n \n pub fn inline_branch(flag: bool) -> u8 {\n-    if flag { 1 } else { 2 }\n+    1 /* ~ changed by cargo-mutants ~ */\n }\n \n #[cfg(test)]\n mod tests {\n     use super::{classify, inline_branch};\n \n     #[test]\n     fn overlapping_zero_test() {\n",
+    "file": "src/lib.rs",
+    "function": {
+      "function_name": "inline_branch",
+      "return_type": "-> u8",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 13
+        },
+        "start": {
+          "column": 1,
+          "line": 11
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "src/lib.rs:12:5: replace inline_branch -> u8 with 1",
+    "package": "testsweeper-fixture",
+    "replacement": "1",
+    "span": {
+      "end": {
+        "column": 29,
+        "line": 12
+      },
+      "start": {
+        "column": 5,
+        "line": 12
+      }
+    }
+  }
+]

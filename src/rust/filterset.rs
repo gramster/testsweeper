@@ -37,7 +37,10 @@ pub fn run_filterset(selected: &[TestKey], all_observed: &[TestKey]) -> String {
     // wrapping the whole selected side again. Verified directly against the
     // test below -- don't add a second layer of parens here without also
     // updating that test's expected string to match.
-    format!("{} | not ({observed_clause})", portfolio_filterset(selected))
+    format!(
+        "{} | not ({observed_clause})",
+        portfolio_filterset(selected)
+    )
 }
 
 fn escape_value(value: &str) -> String {

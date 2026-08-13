@@ -18,7 +18,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use store::Store;
 use workflow::{
-    AnalyzeRequest, AnalyzeWorkflow, NewTestInclusion, RunPortfolioRequest, default_collector, run_portfolio,
+    AnalyzeRequest, AnalyzeWorkflow, NewTestInclusion, RunPortfolioRequest, default_collector,
+    run_portfolio,
 };
 
 pub fn run(cli: Cli) -> Result<(), AppError> {

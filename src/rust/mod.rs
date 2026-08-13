@@ -5,6 +5,7 @@ pub mod discovery;
 pub mod filterset;
 pub mod llvm_json;
 pub mod mutants;
+pub mod mutate_run;
 pub mod mutate_scratch;
 pub mod source_filter;
 pub mod tools;
@@ -24,6 +25,7 @@ pub use llvm_json::{
     RemovalRule, parse_llvm_export,
 };
 pub use mutants::{GeneratedMutant, MutantListError, list_mutants_command, parse_mutants_list};
+pub use mutate_run::{MutateRunError, build_command, run_mutant, single_test_command};
 pub use mutate_scratch::{ScratchError, ScratchWorkspace};
 pub use source_filter::{ExclusionIndex, SourceFilterError, SourceSpan, build_exclusion_index};
 pub(crate) use tools::probe_tool_versions;

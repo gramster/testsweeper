@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{SignalFamily, TestKey, TestObservation};
 use crate::rust::{GeneratedMutant, SourceSpan};
-use crate::store::StoredSignalElement;
+use crate::store::{MutantOutcome, StoredSignalElement};
 
 use super::{OptimizationInput, find_dominated, find_mandatory};
 
@@ -113,6 +113,21 @@ pub fn apply_budget(
     (mutants, dropped)
 }
 
+pub fn quality_scores(results: &[(String, TestKey, MutantOutcome)]) -> BTreeMap<TestKey, f64> {
+    let mut tallies: BTreeMap<TestKey, (u32, u32)> = BTreeMap::new(); // (kills, applicable)
+    for (_, key, outcome) in results {
+        let entry = tallies.entry(key.clone()).or_default();
+        entry.1 += 1;
+        if *outcome == MutantOutcome::Killed {
+            entry.0 += 1;
+        }
+    }
+    tallies
+        .into_iter()
+        .map(|(key, (killed, applicable))| (key, f64::from(killed) / f64::from(applicable)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -122,10 +137,11 @@ mod tests {
     use crate::model::{BuildPlatform, Outcome, SignalFamily, TestKey, TestObservation};
     use crate::optimize::{OptimizationInput, OptimizationTest};
     use crate::rust::{GeneratedMutant, SourceSpan};
-    use crate::store::StoredSignalElement;
+    use crate::store::{MutantOutcome, StoredSignalElement};
 
     use super::{
         AmbiguousMiddle, ambiguous_middle, apply_budget, candidate_mutants, covered_spans,
+        quality_scores,
     };
 
     fn key(name: &str) -> TestKey {
@@ -275,5 +291,23 @@ mod tests {
         let (kept, dropped) = apply_budget(mutants, 300, "campaign-x");
         assert_eq!(kept.len(), 1);
         assert_eq!(dropped, 0);
+    }
+
+    #[test]
+    fn quality_scores_computes_kill_rate_per_test() {
+        let results = vec![
+            ("m1".to_owned(), key("strong"), MutantOutcome::Killed),
+            ("m2".to_owned(), key("strong"), MutantOutcome::Killed),
+            ("m3".to_owned(), key("strong"), MutantOutcome::Survived),
+            ("m1".to_owned(), key("weak"), MutantOutcome::Survived),
+            ("m2".to_owned(), key("weak"), MutantOutcome::Survived),
+            ("m3".to_owned(), key("weak"), MutantOutcome::Survived),
+        ];
+
+        let scores = quality_scores(&results);
+
+        assert!((scores[&key("strong")] - (2.0 / 3.0)).abs() < 1e-9);
+        assert!((scores[&key("weak")] - 0.0).abs() < 1e-9);
+        assert_eq!(scores.get(&key("never_scored")), None);
     }
 }

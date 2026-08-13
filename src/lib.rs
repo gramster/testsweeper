@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use store::Store;
 use workflow::{
-    AnalyzeRequest, AnalyzeWorkflow, RunPortfolioRequest, default_collector, run_portfolio,
+    AnalyzeRequest, AnalyzeWorkflow, NewTestInclusion, RunPortfolioRequest, default_collector, run_portfolio,
 };
 
 pub fn run(cli: Cli) -> Result<(), AppError> {
@@ -68,9 +68,23 @@ fn run_with_signal_handler(
         Command::Run {
             portfolio,
             allow_stale,
+            known_only,
         } => {
-            let request = RunPortfolioRequest::from_cli(portfolio, allow_stale, false)?;
-            run_portfolio(&SystemRunner, request)?;
+            let request = RunPortfolioRequest::from_cli(portfolio, allow_stale, known_only)?;
+            let result = run_portfolio(&SystemRunner, request)?;
+            match result.new_test_inclusion {
+                NewTestInclusion::Active => {
+                    eprintln!("run: including tests new since last analyze");
+                }
+                NewTestInclusion::ManifestPredatesFeature => {
+                    eprintln!(
+                        "run: manifest predates new-test inclusion; re-run analyze to enable"
+                    );
+                }
+                NewTestInclusion::Disabled => {
+                    eprintln!("run: new-test inclusion disabled (--known-only)");
+                }
+            }
             Ok(())
         }
     }

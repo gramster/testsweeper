@@ -40,5 +40,7 @@ pub enum Command {
         portfolio: String,
         #[arg(long)]
         allow_stale: bool,
+        #[arg(long)]
+        known_only: bool,
     },
 }

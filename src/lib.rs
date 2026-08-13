@@ -69,7 +69,7 @@ fn run_with_signal_handler(
             portfolio,
             allow_stale,
         } => {
-            let request = RunPortfolioRequest::from_cli(portfolio, allow_stale)?;
+            let request = RunPortfolioRequest::from_cli(portfolio, allow_stale, false)?;
             run_portfolio(&SystemRunner, request)?;
             Ok(())
         }

@@ -16,7 +16,7 @@ pub use collector::{
 };
 pub use coverage_env::{CoverageEnvironment, CoverageEnvironmentError, parse_show_env};
 pub use discovery::{DiscoveredTest, DiscoveryRequest, TestCatalog, discover_tests};
-pub use filterset::{portfolio_filterset, predicate};
+pub use filterset::{portfolio_filterset, predicate, run_filterset};
 pub use llvm_json::{
     BranchOutcome, CoverageElement, CoverageFilters, CoverageParseError, NormalizedCoverage,
     RemovalRule, parse_llvm_export,

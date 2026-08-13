@@ -32,7 +32,7 @@ use crate::rust::{
     CollectionStatus, CollectionSummary, CollectorOptions, CollectorRequest, CoverageFilters,
     CoverageParseError, DiscoveryRequest, DoctorError, DoctorOptions, InstrumentedCatalog,
     RustCollector, TestCatalog, ValidationRequest, discover_tests, doctor, portfolio_filterset,
-    probe_tool_versions, run_baseline,
+    probe_tool_versions, run_baseline, run_filterset,
 };
 use crate::store::{
     CampaignSeed, EnvironmentKey, FingerprintInput, FingerprintSet, RefreshMode, Store, StoreError,
@@ -719,17 +719,23 @@ pub struct RunPortfolioRequest {
     pub work_dir: PathBuf,
     pub cargo_args: Vec<String>,
     pub allow_stale: bool,
+    pub known_only: bool,
 }
 
 impl RunPortfolioRequest {
-    pub fn from_cli(portfolio: String, allow_stale: bool) -> Result<Self, WorkflowError> {
+    pub fn from_cli(
+        portfolio: String,
+        allow_stale: bool,
+        known_only: bool,
+    ) -> Result<Self, WorkflowError> {
         let cwd = std::env::current_dir()?;
-        Self::from_cwd(portfolio, allow_stale, &cwd)
+        Self::from_cwd(portfolio, allow_stale, known_only, &cwd)
     }
 
     pub fn from_cwd(
         portfolio: String,
         allow_stale: bool,
+        known_only: bool,
         cwd: &Path,
     ) -> Result<Self, WorkflowError> {
         let cwd = absolutize(cwd.to_path_buf())?;
@@ -742,14 +748,32 @@ impl RunPortfolioRequest {
             work_dir,
             cargo_args: Vec::new(),
             allow_stale,
+            known_only,
         })
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NewTestInclusion {
+    /// The manifest carries a non-empty observed set and `--known-only`
+    /// wasn't passed: the filter includes tests new since analyze.
+    Active,
+    /// The manifest predates this feature (empty/absent `all_observed_tests`):
+    /// behaves exactly like today, with no way to distinguish "genuinely no
+    /// tests observed" from "old manifest" -- both fall back identically,
+    /// which is the safe direction.
+    ManifestPredatesFeature,
+    /// `--known-only` was passed, or the manifest carries an explicit raw
+    /// `filterset` override (which always wins verbatim regardless of this
+    /// feature).
+    Disabled,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunResult {
     pub status: i32,
     pub wall_time_ms: u64,
+    pub new_test_inclusion: NewTestInclusion,
 }
 
 pub fn run_portfolio(
@@ -779,8 +803,15 @@ pub fn run_portfolio(
     } else if !request.allow_stale {
         return Err(WorkflowError::UnverifiablePortfolio);
     }
-    let config = write_portfolio_tool_config(&request.work_dir, &manifest)?;
-    timed_nextest_run(
+    let new_test_inclusion = if manifest.filterset.is_some() || request.known_only {
+        NewTestInclusion::Disabled
+    } else if manifest.all_observed_tests.is_empty() {
+        NewTestInclusion::ManifestPredatesFeature
+    } else {
+        NewTestInclusion::Active
+    };
+    let config = write_portfolio_tool_config(&request.work_dir, &manifest, request.known_only)?;
+    let mut result = timed_nextest_run(
         runner,
         &nextest_run_command(
             &request.cwd,
@@ -791,7 +822,9 @@ pub fn run_portfolio(
                 .unwrap_or_else(|| request.cargo_args.as_slice()),
             &config,
         ),
-    )
+    )?;
+    result.new_test_inclusion = new_test_inclusion;
+    Ok(result)
 }
 
 #[derive(Debug, Error)]
@@ -939,7 +972,7 @@ fn prepare_selected_portfolio(
         filterset: None,
         all_observed_tests: Vec::new(),
     };
-    write_portfolio_tool_config(&request.work_dir, &manifest)
+    write_portfolio_tool_config(&request.work_dir, &manifest, true)
 }
 
 fn nextest_run_command(
@@ -975,14 +1008,18 @@ pub struct PortfolioExecution {
 fn write_portfolio_tool_config(
     work_dir: &Path,
     manifest: &PortfolioManifest,
+    known_only: bool,
 ) -> Result<PortfolioExecution, WorkflowError> {
     std::fs::create_dir_all(work_dir)?;
     let profile = format!("testsweeper-{}", Uuid::now_v7().simple());
     let path = work_dir.join(format!("{profile}.toml"));
-    let filterset = manifest
-        .filterset
-        .clone()
-        .unwrap_or_else(|| portfolio_filterset(&manifest.tests));
+    let filterset = manifest.filterset.clone().unwrap_or_else(|| {
+        if known_only {
+            portfolio_filterset(&manifest.tests)
+        } else {
+            run_filterset(&manifest.tests, &manifest.all_observed_tests)
+        }
+    });
     std::fs::write(
         &path,
         format!(
@@ -1012,6 +1049,7 @@ fn timed_nextest_run(
     Ok(RunResult {
         status: output.status,
         wall_time_ms,
+        new_test_inclusion: NewTestInclusion::Disabled,
     })
 }
 
@@ -1504,9 +1542,11 @@ mod tests {
         );
 
         let root_run =
-            RunPortfolioRequest::from_cwd("exact".to_owned(), false, &root_analyze.cwd).unwrap();
+            RunPortfolioRequest::from_cwd("exact".to_owned(), false, false, &root_analyze.cwd)
+                .unwrap();
         let member_run =
-            RunPortfolioRequest::from_cwd("exact".to_owned(), false, &member_analyze.cwd).unwrap();
+            RunPortfolioRequest::from_cwd("exact".to_owned(), false, false, &member_analyze.cwd)
+                .unwrap();
         assert_eq!(root_run.work_dir, expected_work_dir);
         assert_eq!(member_run.work_dir, expected_work_dir);
         assert_eq!(root_run.manifest_path, member_run.manifest_path);
@@ -1630,6 +1670,7 @@ mod tests {
                 work_dir: temp.path().join("target/testsweeper"),
                 cargo_args: Vec::new(),
                 allow_stale: true,
+                known_only: false,
             },
         )
         .unwrap_err();
@@ -1668,12 +1709,186 @@ mod tests {
                 work_dir: temp.path().join("target/testsweeper"),
                 cargo_args: Vec::new(),
                 allow_stale: false,
+                known_only: false,
             },
         );
 
         assert!(
             result.is_ok(),
             "unchanged portfolio was rejected: {result:?}"
+        );
+    }
+
+    #[test]
+    fn run_filter_includes_tests_new_since_analyze_by_default() {
+        let temp = tempdir().unwrap();
+        write_minimal_workspace(temp.path());
+        let store_path = temp.path().join("cache.sqlite");
+        let runner = FakeRunner::default();
+        let collector = FakeCollector::new(CollectionStatus::Complete);
+        let mut request = AnalyzeRequest::for_workspace(temp.path().join("Cargo.toml"));
+        let fingerprint_input = request
+            .fingerprint_input(request.injected_doctor.as_ref().unwrap())
+            .unwrap();
+        request.injected_fingerprints =
+            Some(crate::store::compute_fingerprints(&fingerprint_input).unwrap());
+
+        {
+            let mut store = Store::open(&store_path).unwrap();
+            AnalyzeWorkflow::new(&runner, &mut store, &collector)
+                .run(request)
+                .unwrap();
+        }
+
+        // AnalyzeWorkflow's own internal passes (baseline, per-test collection)
+        // already write their own testsweeper-<uuid>.toml files into this same
+        // directory -- snapshot what's there *before* run_portfolio, so the
+        // file this test inspects afterward is unambiguously the one
+        // write_portfolio_tool_config just wrote, not a leftover from analyze.
+        let work_dir = temp.path().join("target/testsweeper");
+        let before: std::collections::BTreeSet<_> = std::fs::read_dir(&work_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name())
+            .collect();
+
+        let result = run_portfolio(
+            &runner,
+            RunPortfolioRequest {
+                manifest_path: work_dir.join("portfolio-exact.json"),
+                workspace_manifest_path: temp.path().join("Cargo.toml"),
+                cwd: temp.path().to_path_buf(),
+                work_dir: work_dir.clone(),
+                cargo_args: Vec::new(),
+                allow_stale: false,
+                known_only: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result.new_test_inclusion, super::NewTestInclusion::Active);
+        // The generated nextest profile TOML is the actual thing nextest reads;
+        // assert on its content directly rather than trusting the enum alone.
+        let generated_toml = std::fs::read_dir(&work_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("testsweeper-")
+                    && !before.contains(&entry.file_name())
+            })
+            .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+            .expect("write_portfolio_tool_config must have written a new profile TOML");
+        assert!(
+            generated_toml.contains("not ("),
+            "the generated filter must include the negated observed-set clause: {generated_toml}"
+        );
+    }
+
+    #[test]
+    fn known_only_restores_the_exact_portfolio_filter() {
+        let temp = tempdir().unwrap();
+        write_minimal_workspace(temp.path());
+        let store_path = temp.path().join("cache.sqlite");
+        let runner = FakeRunner::default();
+        let collector = FakeCollector::new(CollectionStatus::Complete);
+        let mut request = AnalyzeRequest::for_workspace(temp.path().join("Cargo.toml"));
+        let fingerprint_input = request
+            .fingerprint_input(request.injected_doctor.as_ref().unwrap())
+            .unwrap();
+        request.injected_fingerprints =
+            Some(crate::store::compute_fingerprints(&fingerprint_input).unwrap());
+
+        {
+            let mut store = Store::open(&store_path).unwrap();
+            AnalyzeWorkflow::new(&runner, &mut store, &collector)
+                .run(request)
+                .unwrap();
+        }
+
+        let work_dir = temp.path().join("target/testsweeper");
+        let before: std::collections::BTreeSet<_> = std::fs::read_dir(&work_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name())
+            .collect();
+
+        let result = run_portfolio(
+            &runner,
+            RunPortfolioRequest {
+                manifest_path: work_dir.join("portfolio-exact.json"),
+                workspace_manifest_path: temp.path().join("Cargo.toml"),
+                cwd: temp.path().to_path_buf(),
+                work_dir: work_dir.clone(),
+                cargo_args: Vec::new(),
+                allow_stale: false,
+                known_only: true,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result.new_test_inclusion, super::NewTestInclusion::Disabled);
+        let generated_toml = std::fs::read_dir(&work_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("testsweeper-")
+                    && !before.contains(&entry.file_name())
+            })
+            .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+            .unwrap();
+        assert!(
+            !generated_toml.contains("not ("),
+            "--known-only must produce exactly today's portfolio-only filter: {generated_toml}"
+        );
+    }
+
+    #[test]
+    fn an_old_manifest_without_all_observed_tests_falls_back_gracefully() {
+        let temp = tempdir().unwrap();
+        write_minimal_workspace(temp.path());
+        let work_dir = temp.path().join("target/testsweeper");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        // A manifest written before this feature existed: no all_observed_tests
+        // key at all (not even an empty array), matching a real pre-existing
+        // file on disk rather than one already round-tripped through today's
+        // writer.
+        std::fs::write(
+            work_dir.join("portfolio-exact.json"),
+            serde_json::json!({
+                "schema_major": 1,
+                "campaign_id": "campaign-old",
+                "campaign_fingerprint": "fp-old",
+                "portfolio_name": "exact",
+                "validation_status": "verified",
+                "tests": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let result = run_portfolio(
+            &FakeRunner::default(),
+            RunPortfolioRequest {
+                manifest_path: work_dir.join("portfolio-exact.json"),
+                workspace_manifest_path: temp.path().join("Cargo.toml"),
+                cwd: temp.path().to_path_buf(),
+                work_dir: work_dir.clone(),
+                cargo_args: Vec::new(),
+                allow_stale: true,
+                known_only: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            result.new_test_inclusion,
+            super::NewTestInclusion::ManifestPredatesFeature
         );
     }
 
@@ -1727,6 +1942,7 @@ mod tests {
                 work_dir: temp.path().join("target/testsweeper"),
                 cargo_args: Vec::new(),
                 allow_stale: false,
+                known_only: false,
             },
         );
 
@@ -1808,6 +2024,7 @@ mod tests {
             work_dir: temp.path().join("target/testsweeper"),
             cargo_args: Vec::new(),
             allow_stale: false,
+            known_only: false,
         };
 
         for runner in [

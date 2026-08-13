@@ -1,6 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::model::TestKey;
+use crate::model::{SignalFamily, TestKey, TestObservation};
+use crate::rust::{GeneratedMutant, SourceSpan};
+use crate::store::StoredSignalElement;
 
 use super::{OptimizationInput, find_dominated, find_mandatory};
 
@@ -22,16 +24,104 @@ pub fn ambiguous_middle(input: &OptimizationInput) -> AmbiguousMiddle {
     AmbiguousMiddle { tests }
 }
 
+/// Maps the ambiguous-middle bucket's test observations to the (file,
+/// source-span) pairs they cover, using the campaign's stored signal-element
+/// display data to translate opaque region/branch ids into source
+/// locations.
+pub fn covered_spans(
+    bucket: &AmbiguousMiddle,
+    observations: &[TestObservation],
+    signal_elements: &[StoredSignalElement],
+) -> Vec<(String, SourceSpan)> {
+    let covered_ids: BTreeSet<(SignalFamily, u32)> = observations
+        .iter()
+        .filter(|observation| bucket.tests.contains(&observation.key))
+        .flat_map(|observation| {
+            observation
+                .signals
+                .iter()
+                .flat_map(|(family, ids)| ids.iter().map(move |id| (*family, *id)))
+        })
+        .collect();
+
+    let mut spans: Vec<(String, SourceSpan)> = signal_elements
+        .iter()
+        .filter(|element| covered_ids.contains(&(element.family, element.element_id)))
+        .filter_map(|element| span_from_display(&element.display))
+        .collect();
+    spans.sort();
+    spans.dedup();
+    spans
+}
+
+fn span_from_display(display: &BTreeMap<String, String>) -> Option<(String, SourceSpan)> {
+    let path = display.get("path")?.clone();
+    let start_line = display.get("start_line")?.parse().ok()?;
+    let start_col = display.get("start_col")?.parse().ok()?;
+    let end_line = display.get("end_line")?.parse().ok()?;
+    let end_col = display.get("end_col")?.parse().ok()?;
+    Some((path, SourceSpan::new(start_line, start_col, end_line, end_col)))
+}
+
+/// Filters cargo-mutants' full mutant list down to just the mutants whose
+/// own span overlaps at least one of the given (file, span) pairs.
+pub fn candidate_mutants(
+    mutants: &[GeneratedMutant],
+    spans: &[(String, SourceSpan)],
+) -> Vec<GeneratedMutant> {
+    mutants
+        .iter()
+        .filter(|mutant| {
+            spans
+                .iter()
+                .any(|(file, span)| *file == mutant.file && span.overlaps(mutant.span))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Caps `mutants` at `budget`, sampling deterministically so repeated
+/// `mutate` runs on an unchanged campaign sample the same subset. The
+/// sample is keyed by a hash of `(campaign_id, mutant_id)` -- not by
+/// mutant discovery order, so it doesn't depend on filesystem iteration
+/// order -- and not by any random seed, so the sample stays stable across
+/// runs and processes for the same campaign id.
+pub fn apply_budget(
+    mut mutants: Vec<GeneratedMutant>,
+    budget: usize,
+    campaign_id: &str,
+) -> (Vec<GeneratedMutant>, usize) {
+    if mutants.len() <= budget {
+        return (mutants, 0);
+    }
+
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    mutants.sort_by_key(|mutant| {
+        let mut hasher = DefaultHasher::new();
+        campaign_id.hash(&mut hasher);
+        mutant.mutant_id.hash(&mut hasher);
+        hasher.finish()
+    });
+    let dropped = mutants.len() - budget;
+    mutants.truncate(budget);
+    mutants.sort_by(|a, b| a.mutant_id.cmp(&b.mutant_id)); // restore deterministic output order
+    (mutants, dropped)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use roaring::RoaringBitmap;
 
-    use crate::model::{BuildPlatform, SignalFamily, TestKey};
+    use crate::model::{BuildPlatform, Outcome, SignalFamily, TestKey, TestObservation};
     use crate::optimize::{OptimizationInput, OptimizationTest};
+    use crate::rust::{GeneratedMutant, SourceSpan};
+    use crate::store::StoredSignalElement;
 
-    use super::ambiguous_middle;
+    use super::{AmbiguousMiddle, ambiguous_middle, apply_budget, candidate_mutants, covered_spans};
 
     fn key(name: &str) -> TestKey {
         TestKey {
@@ -75,5 +165,105 @@ mod tests {
             bucket.tests,
             std::collections::BTreeSet::from([key("overlap_a"), key("overlap_b")])
         );
+    }
+
+    fn observation(key: TestKey, region_ids: &[u32]) -> TestObservation {
+        TestObservation {
+            key,
+            outcome: Outcome::Passed,
+            duration_ms: 1,
+            instrumented_duration_ms: Some(1),
+            signals: BTreeMap::from([(SignalFamily::Regions, region_ids.to_vec())]),
+        }
+    }
+
+    fn element(id: u32, file: &str, start_line: u32, end_line: u32) -> StoredSignalElement {
+        StoredSignalElement {
+            family: SignalFamily::Regions,
+            element_id: id,
+            canonical_key: format!("{file}:{start_line}:1-{end_line}:1#0"),
+            display: BTreeMap::from([
+                ("path".to_owned(), file.to_owned()),
+                ("start_line".to_owned(), start_line.to_string()),
+                ("start_col".to_owned(), "1".to_owned()),
+                ("end_line".to_owned(), end_line.to_string()),
+                ("end_col".to_owned(), "1".to_owned()),
+            ]),
+        }
+    }
+
+    fn mutant(id: &str, file: &str, start_line: u32, end_line: u32) -> GeneratedMutant {
+        GeneratedMutant {
+            mutant_id: id.to_owned(),
+            file: file.to_owned(),
+            span: SourceSpan::new(start_line, 1, end_line, 1),
+            genre: "FnValue".to_owned(),
+            diff: "diff".to_owned(),
+        }
+    }
+
+    #[test]
+    fn covered_spans_only_includes_bucket_tests_regions() {
+        let bucket = AmbiguousMiddle {
+            tests: std::collections::BTreeSet::from([key("in_bucket")]),
+        };
+        let observations = vec![
+            observation(key("in_bucket"), &[1]),
+            observation(key("not_in_bucket"), &[2]),
+        ];
+        let elements = vec![
+            element(1, "src/lib.rs", 10, 12),
+            element(2, "src/lib.rs", 50, 52),
+        ];
+
+        let spans = covered_spans(&bucket, &observations, &elements);
+
+        assert_eq!(spans, vec![("src/lib.rs".to_owned(), SourceSpan::new(10, 1, 12, 1))]);
+    }
+
+    #[test]
+    fn candidate_mutants_keeps_only_overlapping_ones() {
+        let spans = vec![("src/lib.rs".to_owned(), SourceSpan::new(10, 1, 12, 1))];
+        let mutants = vec![
+            mutant("m1", "src/lib.rs", 11, 11),   // overlaps
+            mutant("m2", "src/lib.rs", 100, 101), // no overlap
+            mutant("m3", "src/other.rs", 11, 11), // different file
+        ];
+
+        let candidates = candidate_mutants(&mutants, &spans);
+
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].mutant_id, "m1");
+    }
+
+    #[test]
+    fn budget_sampling_is_deterministic_for_the_same_campaign_id() {
+        let mutants: Vec<_> = (0..50).map(|i| mutant(&format!("m{i}"), "src/lib.rs", i, i)).collect();
+
+        let (first, dropped_first) = apply_budget(mutants.clone(), 10, "campaign-x");
+        let (second, dropped_second) = apply_budget(mutants.clone(), 10, "campaign-x");
+        let (different, _) = apply_budget(mutants, 10, "campaign-y");
+
+        assert_eq!(first.len(), 10);
+        assert_eq!(dropped_first, 40);
+        assert_eq!(dropped_second, 40);
+        assert_eq!(
+            first.iter().map(|m| &m.mutant_id).collect::<Vec<_>>(),
+            second.iter().map(|m| &m.mutant_id).collect::<Vec<_>>(),
+            "same campaign id must sample the same subset"
+        );
+        assert_ne!(
+            first.iter().map(|m| &m.mutant_id).collect::<Vec<_>>(),
+            different.iter().map(|m| &m.mutant_id).collect::<Vec<_>>(),
+            "different campaign ids should (almost certainly) sample differently"
+        );
+    }
+
+    #[test]
+    fn budget_larger_than_the_bucket_keeps_everything() {
+        let mutants = vec![mutant("m1", "src/lib.rs", 1, 1)];
+        let (kept, dropped) = apply_budget(mutants, 300, "campaign-x");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(dropped, 0);
     }
 }

@@ -2,7 +2,7 @@ use std::fmt::Write;
 
 use crate::artifact::{
     AnalysisArtifactV1, ArtifactEnvelope, CampaignStatusV1, DiagnosticV1, ParetoPointV1,
-    PortfolioNameV1, PortfolioV1, SignalFamilyV1,
+    PortfolioNameV1, PortfolioV1, SignalFamilyV1, TestObservationV1,
 };
 use crate::report::{RenderError, Renderer};
 
@@ -22,6 +22,7 @@ pub fn render_terminal(artifact: &ArtifactEnvelope, color: bool) -> Result<Strin
     write_status(&mut output, artifact, color)?;
     write_exact_summary(&mut output, &artifact.analysis, color)?;
     write_portfolio_table(&mut output, &artifact.analysis)?;
+    write_mutation_summary(&mut output, &artifact.analysis)?;
     write_pareto(&mut output, &artifact.analysis.pareto)?;
     write_warnings(&mut output, &artifact.analysis.diagnostics)?;
     write_recommendation_note(&mut output)?;
@@ -143,6 +144,49 @@ fn write_portfolio_table(
             )?;
         }
     }
+    writeln!(output)?;
+    Ok(())
+}
+
+/// Renders per-test mutation kill rates and the campaign-level `mutate`
+/// counters. A no-op -- appends nothing at all -- for any campaign that has
+/// never run `mutate`, which is every campaign that predates this feature:
+/// `analysis.mutation_summary` is only ever `Some` once a `mutate` run has
+/// persisted it.
+fn write_mutation_summary(
+    output: &mut String,
+    analysis: &AnalysisArtifactV1,
+) -> Result<(), RenderError> {
+    let Some(summary) = &analysis.mutation_summary else {
+        return Ok(());
+    };
+
+    let mut scored: Vec<&TestObservationV1> = analysis
+        .tests
+        .iter()
+        .filter(|test| test.mutation_quality.is_some())
+        .collect();
+    scored.sort_by(|left, right| left.key.cmp(&right.key));
+
+    if !scored.is_empty() {
+        writeln!(output, "Mutation quality:")?;
+        for test in scored {
+            writeln!(
+                output,
+                "  {}::{}: {:.2}% mutation kill rate",
+                test.key.binary_id,
+                test.key.name,
+                test.mutation_quality.unwrap_or(0.0) * 100.0,
+            )?;
+        }
+        writeln!(output)?;
+    }
+
+    writeln!(
+        output,
+        "Mutation testing: {} mutants generated, {} tested, {} dropped by budget",
+        summary.generated, summary.tested, summary.dropped_by_budget,
+    )?;
     writeln!(output)?;
     Ok(())
 }

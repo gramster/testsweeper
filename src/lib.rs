@@ -30,8 +30,8 @@ fn run_with_signal_handler(
     install_signal_handler: impl FnOnce(Arc<AtomicBool>) -> Result<(), AppError>,
 ) -> Result<(), AppError> {
     match cli.command {
-        Command::Doctor { branch } => {
-            let report = doctor(&SystemRunner, DoctorOptions { branch })?;
+        Command::Doctor { branch, mutants } => {
+            let report = doctor(&SystemRunner, DoctorOptions { branch, mutants })?;
             println!("{}", report.render());
             Ok(())
         }
@@ -54,6 +54,57 @@ fn run_with_signal_handler(
                 cargo_args,
                 cancelled,
             )
+        }
+        Command::Mutate {
+            campaign,
+            mutants_budget,
+            include_mandatory,
+            refresh,
+        } => {
+            let request = workflow::MutateRequest::from_cli(
+                campaign.map(testsweeper_campaign_id),
+                mutants_budget,
+                include_mandatory,
+                refresh,
+            )?;
+            let mut store = Store::open(request.work_dir.join("cache.sqlite"))
+                .map_err(workflow::WorkflowError::from)?;
+            let summary = workflow::run_mutate(&SystemRunner, &mut store, request)?;
+            println!(
+                "mutate: {} mutants generated, {} tested, {} dropped by budget, {} unviable",
+                summary.mutants_generated,
+                summary.mutants_tested,
+                summary.mutants_dropped_by_budget,
+                summary.mutants_unviable
+            );
+            if summary.pairs_not_discovered > 0 {
+                eprintln!(
+                    "warning: {} (mutant, test) pairs were skipped because their tests were not \
+                     in this run's discovery catalog; their quality scores are incomplete",
+                    summary.pairs_not_discovered
+                );
+            }
+            // A single non-compiling mutant is an ordinary, expected outcome
+            // of mutating arbitrary code. Every attempted mutant failing to
+            // build is a different signal: a systemic problem (a cargo
+            // argument `cargo build` doesn't accept, even though `cargo
+            // nextest run` does -- these run through different commands)
+            // that would otherwise look identical to ordinary unviable
+            // mutants, silently persisting an empty mutation summary with
+            // nothing to diagnose it by.
+            if summary.mutants_tested == 0
+                && summary.mutants_unviable > 0
+                && let Some(stderr) = &summary.first_build_failure_stderr
+            {
+                eprintln!(
+                    "warning: every attempted mutant ({}) failed to build; this usually \
+                     means a systemic problem rather than {} individually bad mutations \
+                     (e.g. a cargo argument that `cargo build` rejects). First build \
+                     failure:\n{stderr}",
+                    summary.mutants_unviable, summary.mutants_unviable
+                );
+            }
+            Ok(())
         }
         Command::Report { campaign } => {
             let cwd = std::env::current_dir()?;

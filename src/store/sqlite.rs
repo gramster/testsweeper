@@ -9,9 +9,10 @@ use crate::model::{
 };
 
 use super::{
-    CampaignSeed, HistorySample, RefreshMode, StoreError, StoreResult, StoredCampaign,
-    StoredSignalElement, campaign_phase_from_str, campaign_phase_to_str, campaign_status_from_str,
-    campaign_status_to_str, outcome_from_str, outcome_to_str,
+    CampaignSeed, HistorySample, MutantOutcome, MutantRecord, RefreshMode, StoreError, StoreResult,
+    StoredCampaign, StoredSignalElement, campaign_phase_from_str, campaign_phase_to_str,
+    campaign_status_from_str, campaign_status_to_str, mutant_outcome_from_str,
+    mutant_outcome_to_str, outcome_from_str, outcome_to_str,
 };
 
 const SCHEMA: &str = include_str!("schema.sql");
@@ -157,6 +158,178 @@ impl Store {
                     .transpose()?,
                 serde_json::to_string(&observation.signals)?,
             ],
+        )?;
+        transaction.execute(
+            "UPDATE campaigns SET updated_at = ?2 WHERE id = ?1",
+            params![campaign_id.0, now],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn save_mutant(
+        &mut self,
+        campaign_id: &CampaignId,
+        mutant: &MutantRecord,
+    ) -> StoreResult<()> {
+        let now = now_timestamp()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "INSERT INTO mutants (
+                campaign_id, mutant_id, file, start_line, start_col, end_line, end_col, genre, diff
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(campaign_id, mutant_id) DO NOTHING",
+            params![
+                campaign_id.0,
+                mutant.mutant_id,
+                mutant.file,
+                i64::from(mutant.span.start_line),
+                i64::from(mutant.span.start_col),
+                i64::from(mutant.span.end_line),
+                i64::from(mutant.span.end_col),
+                mutant.genre,
+                mutant.diff,
+            ],
+        )?;
+        transaction.execute(
+            "UPDATE campaigns SET updated_at = ?2 WHERE id = ?1",
+            params![campaign_id.0, now],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn save_mutant_result(
+        &mut self,
+        campaign_id: &CampaignId,
+        mutant_id: &str,
+        test_key: &TestKey,
+        outcome: MutantOutcome,
+    ) -> StoreResult<()> {
+        let now = now_timestamp()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "INSERT INTO mutant_results (campaign_id, mutant_id, test_key, outcome)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(campaign_id, mutant_id, test_key) DO UPDATE SET outcome = excluded.outcome",
+            params![
+                campaign_id.0,
+                mutant_id,
+                serde_json::to_string(test_key)?,
+                mutant_outcome_to_str(outcome),
+            ],
+        )?;
+        transaction.execute(
+            "UPDATE campaigns SET updated_at = ?2 WHERE id = ?1",
+            params![campaign_id.0, now],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn completed_mutant_results(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> StoreResult<BTreeSet<(String, TestKey)>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT mutant_id, test_key FROM mutant_results WHERE campaign_id = ?1")?;
+        let rows = statement.query_map(params![campaign_id.0], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut pairs = BTreeSet::new();
+        for row in rows {
+            let (mutant_id, test_key_json) = row?;
+            pairs.insert((mutant_id, serde_json::from_str(&test_key_json)?));
+        }
+        Ok(pairs)
+    }
+
+    pub fn mutant_results(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> StoreResult<Vec<(String, TestKey, MutantOutcome)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT mutant_id, test_key, outcome FROM mutant_results WHERE campaign_id = ?1",
+        )?;
+        let rows = statement.query_map(params![campaign_id.0], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut results = Vec::new();
+        for row in rows {
+            let (mutant_id, test_key_json, outcome_str) = row?;
+            results.push((
+                mutant_id,
+                serde_json::from_str(&test_key_json)?,
+                mutant_outcome_from_str(&outcome_str)?,
+            ));
+        }
+        Ok(results)
+    }
+
+    pub fn stored_mutants(&self, campaign_id: &CampaignId) -> StoreResult<Vec<MutantRecord>> {
+        let mut statement = self.connection.prepare(
+            "SELECT mutant_id, file, start_line, start_col, end_line, end_col, genre, diff
+             FROM mutants WHERE campaign_id = ?1 ORDER BY mutant_id ASC",
+        )?;
+        let rows = statement.query_map(params![campaign_id.0], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+            ))
+        })?;
+        let mut mutants = Vec::new();
+        for row in rows {
+            let (mutant_id, file, start_line, start_col, end_line, end_col, genre, diff) = row?;
+            mutants.push(MutantRecord {
+                mutant_id,
+                file,
+                span: crate::rust::SourceSpan::new(
+                    to_u32(start_line)?,
+                    to_u32(start_col)?,
+                    to_u32(end_line)?,
+                    to_u32(end_col)?,
+                ),
+                genre,
+                diff,
+            });
+        }
+        Ok(mutants)
+    }
+
+    /// Discards every mutant and mutant result recorded for `campaign_id`.
+    /// This is what `mutate --refresh` uses to start a campaign's mutation
+    /// testing over from scratch. Both tables are cleared explicitly rather
+    /// than relying on `mutant_results`' `ON DELETE CASCADE`, since this
+    /// connection never enables `PRAGMA foreign_keys` (SQLite's default is
+    /// off), so the cascade would not fire and the results would be
+    /// orphaned instead of deleted.
+    pub fn clear_mutants(&mut self, campaign_id: &CampaignId) -> StoreResult<()> {
+        let now = now_timestamp()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "DELETE FROM mutant_results WHERE campaign_id = ?1",
+            params![campaign_id.0],
+        )?;
+        transaction.execute(
+            "DELETE FROM mutants WHERE campaign_id = ?1",
+            params![campaign_id.0],
         )?;
         transaction.execute(
             "UPDATE campaigns SET updated_at = ?2 WHERE id = ?1",

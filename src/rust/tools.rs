@@ -12,6 +12,7 @@ const NIGHTLY_TOOLCHAIN: &str = "nightly";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DoctorOptions {
     pub branch: bool,
+    pub mutants: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -22,6 +23,8 @@ pub struct DoctorReport {
     pub nextest_version: String,
     pub llvm_cov_version: String,
     pub branch_requested: bool,
+    pub cargo_mutants_version: String,
+    pub mutants_requested: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -35,6 +38,11 @@ impl DoctorReport {
     pub fn render(&self) -> String {
         let branch_status = if self.branch_requested {
             format!("ready (`cargo +{NIGHTLY_TOOLCHAIN} llvm-cov --help` exposes `--branch`)")
+        } else {
+            "not requested".to_owned()
+        };
+        let mutants_status = if self.mutants_requested {
+            format!("ready ({})", first_line(&self.cargo_mutants_version))
         } else {
             "not requested".to_owned()
         };
@@ -52,6 +60,7 @@ impl DoctorReport {
                 first_line(&self.llvm_cov_version)
             ),
             format!("branch coverage: {branch_status}"),
+            format!("cargo-mutants: {mutants_status}"),
         ]
         .join("\n")
     }
@@ -172,6 +181,14 @@ fn doctor_in(
         require_llvm_tools(runner, cwd, Some(nightly_toolchain))?;
     }
 
+    let cargo_mutants_version = if options.mutants {
+        let mutants_version =
+            require_success(runner, command("cargo", ["mutants", "--version"], cwd))?;
+        normalize_output(&mutants_version.stdout)
+    } else {
+        String::new()
+    };
+
     Ok(DoctorReport {
         ready: true,
         os: os.to_owned(),
@@ -179,6 +196,8 @@ fn doctor_in(
         nextest_version: normalize_output(&nextest_version.stdout),
         llvm_cov_version: normalize_output(&llvm_cov_version.stdout),
         branch_requested: options.branch,
+        cargo_mutants_version,
+        mutants_requested: options.mutants,
     })
 }
 
@@ -421,6 +440,9 @@ fn install_hint(spec: &CommandSpec) -> String {
         ("cargo", Some("llvm-cov"), _) => {
             "Install or update cargo-llvm-cov: cargo install cargo-llvm-cov.".to_owned()
         }
+        ("cargo", Some("mutants"), _) => {
+            "Install cargo-mutants: cargo install cargo-mutants --locked.".to_owned()
+        }
         ("cargo", Some(toolchain), Some("llvm-cov")) if toolchain.starts_with('+') => format!(
             "Install the {} toolchain with rustup and update cargo-llvm-cov: rustup toolchain install {} && cargo install cargo-llvm-cov.",
             &toolchain[1..],
@@ -493,7 +515,10 @@ mod tests {
 
         let report = doctor_in(
             &runner,
-            DoctorOptions { branch: false },
+            DoctorOptions {
+                branch: false,
+                mutants: false,
+            },
             "linux",
             Path::new("/tmp"),
             "nightly",
@@ -540,7 +565,14 @@ mod tests {
         ])
         .expect_cwd(&cwd);
 
-        let report = doctor(&runner, DoctorOptions { branch: false }).unwrap();
+        let report = doctor(
+            &runner,
+            DoctorOptions {
+                branch: false,
+                mutants: false,
+            },
+        )
+        .unwrap();
 
         assert_eq!(report.os, env::consts::OS);
     }
@@ -550,7 +582,10 @@ mod tests {
         let runner = FakeRunner::from_outputs([]);
         let error = doctor_in(
             &runner,
-            DoctorOptions { branch: false },
+            DoctorOptions {
+                branch: false,
+                mutants: false,
+            },
             "windows",
             Path::new("/tmp"),
             "nightly",
@@ -591,7 +626,10 @@ mod tests {
 
         let error = doctor_in(
             &runner,
-            DoctorOptions { branch: false },
+            DoctorOptions {
+                branch: false,
+                mutants: false,
+            },
             "linux",
             Path::new("/tmp"),
             "nightly",
@@ -631,7 +669,10 @@ mod tests {
 
         let error = doctor_in(
             &runner,
-            DoctorOptions { branch: false },
+            DoctorOptions {
+                branch: false,
+                mutants: false,
+            },
             "linux",
             Path::new("/tmp"),
             "nightly",
@@ -672,7 +713,10 @@ mod tests {
 
         let error = doctor_in(
             &runner,
-            DoctorOptions { branch: true },
+            DoctorOptions {
+                branch: true,
+                mutants: false,
+            },
             "linux",
             Path::new("/tmp"),
             "nightly",
@@ -680,6 +724,105 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("--branch"), "{error}");
+    }
+
+    #[test]
+    fn doctor_checks_cargo_mutants_when_requested() {
+        let runner = FakeRunner::from_outputs([
+            ok(
+                "rustc -vV",
+                "rustc 1.90.0\nhost: x86_64-unknown-linux-gnu\n",
+            ),
+            ok(
+                "rustc --print target-libdir",
+                "/toolchains/stable/lib/rustlib/x86_64-unknown-linux-gnu/lib\n",
+            ),
+            ok(
+                "/toolchains/stable/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata --version",
+                "LLVM version 21.1.0\n",
+            ),
+            ok(
+                "/toolchains/stable/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-cov --version",
+                "LLVM version 21.1.0\n",
+            ),
+            ok("cargo nextest --version", "cargo-nextest 0.9.140\n"),
+            ok(
+                "cargo nextest run --help",
+                "--tool-config-file <TOOL:ABS_PATH>\n",
+            ),
+            ok("cargo llvm-cov --version", "cargo-llvm-cov 0.7.0\n"),
+            ok("cargo llvm-cov show-env --help", "--sh\n"),
+            ok("cargo mutants --version", "cargo-mutants 25.3.1\n"),
+        ]);
+
+        let report = doctor_in(
+            &runner,
+            DoctorOptions {
+                branch: false,
+                mutants: true,
+            },
+            "linux",
+            Path::new("/tmp"),
+            "nightly",
+        )
+        .unwrap();
+
+        assert!(report.ready);
+        assert_eq!(report.cargo_mutants_version, "cargo-mutants 25.3.1");
+        assert!(report.render().contains("cargo-mutants"), "{report:?}");
+    }
+
+    #[test]
+    fn doctor_reports_missing_cargo_mutants_as_unavailable() {
+        let runner = FakeRunner::from_outputs([
+            ok(
+                "rustc -vV",
+                "rustc 1.90.0\nhost: x86_64-unknown-linux-gnu\n",
+            ),
+            ok(
+                "rustc --print target-libdir",
+                "/toolchains/stable/lib/rustlib/x86_64-unknown-linux-gnu/lib\n",
+            ),
+            ok(
+                "/toolchains/stable/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata --version",
+                "LLVM version 21.1.0\n",
+            ),
+            ok(
+                "/toolchains/stable/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-cov --version",
+                "LLVM version 21.1.0\n",
+            ),
+            ok("cargo nextest --version", "cargo-nextest 0.9.140\n"),
+            ok(
+                "cargo nextest run --help",
+                "--tool-config-file <TOOL:ABS_PATH>\n",
+            ),
+            ok("cargo llvm-cov --version", "cargo-llvm-cov 0.7.0\n"),
+            ok("cargo llvm-cov show-env --help", "--sh\n"),
+            missing_cargo_subcommand("cargo mutants --version", "mutants"),
+        ]);
+
+        let error = doctor_in(
+            &runner,
+            DoctorOptions {
+                branch: false,
+                mutants: true,
+            },
+            "linux",
+            Path::new("/tmp"),
+            "nightly",
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(error, super::DoctorError::ToolUnavailable { .. }),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("cargo install cargo-mutants --locked"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -706,7 +849,10 @@ mod tests {
 
         let error = doctor_in(
             &runner,
-            DoctorOptions { branch: false },
+            DoctorOptions {
+                branch: false,
+                mutants: false,
+            },
             "linux",
             Path::new("/tmp"),
             "nightly",
@@ -752,7 +898,10 @@ mod tests {
 
         let error = doctor_in(
             &runner,
-            DoctorOptions { branch: false },
+            DoctorOptions {
+                branch: false,
+                mutants: false,
+            },
             "linux",
             Path::new("/tmp"),
             "nightly",
@@ -803,7 +952,10 @@ mod tests {
 
         let error = doctor_in(
             &runner,
-            DoctorOptions { branch: false },
+            DoctorOptions {
+                branch: false,
+                mutants: false,
+            },
             "linux",
             Path::new("/tmp"),
             "nightly",

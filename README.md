@@ -84,6 +84,32 @@ Anything after `--` is passed straight through to Cargo/Nextest for test selecti
 
 Analysis excludes ignored tests by default (while honoring an explicit Nextest ignored-test selection passed through the trailing Cargo/Nextest arguments) and excludes test-only source (`tests/`, `benches/`, `examples/`, generated `target/` files, and inline `#[cfg(test)]` code). It requires a clean passing baseline run first, and finishes by re-running the Exact portfolio under fresh coverage to verify it before certifying the campaign.
 
+### `testsweeper mutate`
+
+Adds mutation testing as a tie-break signal, on top of an already-`Complete` campaign:
+
+```bash
+testsweeper analyze -- --workspace   # must run first and complete
+testsweeper mutate
+testsweeper report                   # now shows mutation quality
+```
+
+Coverage alone often can't distinguish between tests that exercise the same lines — `mutate` breaks those ties. It generates mutants (via `cargo-mutants`) scoped to the code covered only by the "ambiguous middle": tests that are neither *mandatory* (the sole test covering something) nor *dominated* (their coverage is a strict subset of another test's), since those two groups are already decided regardless of mutation data. Each mutant is applied once, built once, and then tested against every candidate test in an isolated scratch copy of your workspace — your real source tree is never touched. The resulting per-test mutant-kill rate feeds back into the optimizer as a tie-break inside Exact's greedy selection, so among tests that cover identical code, `mutate` prefers the one that also catches more injected faults.
+
+Like `report`, `mutate` defaults to the latest campaign (`--campaign <id>` picks another) and is a separate, explicitly-invoked step — `analyze` never runs it automatically, and it collects no coverage of its own. It's resumable the same way `analyze` is: a `mutate` run that already has stored mutants for the campaign reuses that mutant set and skips (mutant, test) pairs it has already scored, instead of starting over.
+
+Useful flags:
+
+- `--mutants-budget <n>` (default 300) caps how many mutants get generated and tested, so cost stays bounded on a large ambiguous middle.
+- `--include-mandatory` also scores mandatory tests, for visibility — they're still selected unconditionally by the optimizer regardless of score, so this changes what gets *reported*, never what gets *selected*. Because a resumed run reuses whichever mutant set the campaign already has instead of re-listing, turning this on for a campaign you've already mutated has no effect until you also pass `--refresh`.
+- `--refresh` discards any stored mutants and results for the campaign and starts over.
+
+Two things worth knowing before you rely on it:
+
+- Mutation quality is a tie-break among coverage-equivalent tests, not a general code-quality score — it never changes *what* a portfolio covers, only which of several equally-covering tests gets picked.
+- `mutate` can change which tests make up the Exact portfolio (mutation quality shifted a tie). When it does, the previous Exact certification is dropped rather than carried forward, because that new selection was never actually run and verified together — `mutate` doesn't collect coverage, so it can't verify it either. `report` then shows Exact as unverified, `portfolio-exact.json` is withdrawn, and `testsweeper run exact` refuses until a fresh `analyze` re-validates the new selection. If mutation quality *doesn't* change the selection, the existing certification is preserved.
+- The scratch copy `mutate` builds and tests mutants in lives outside your workspace, at a stable path under your system's temp directory (derived from your workspace path, so it's the same path every time). It's deliberately never cleaned up automatically and is reused across `mutate` runs — like a `target/` directory, keeping it warm avoids paying a full rebuild on every invocation.
+
 ### `testsweeper report`
 
 Re-renders the terminal summary, HTML report, and portfolio files from what's already stored — no tests are re-run:
@@ -133,9 +159,9 @@ The HTML report is a summary — it deliberately leaves out your source code, fu
 
 ## What's not in V1 (and what might come later)
 
-TestSweeper V1 measures coverage and runtime only. It does not generate or evaluate mutants, import historical CI failures, select tests from a code diff, or support Windows, doctests, benchmarks, or non-`libtest` runners.
+TestSweeper V1's core analysis measures coverage and runtime only. It does not import historical CI failures, select tests from a code diff, or support Windows, doctests, benchmarks, or non-`libtest` runners.
 
-Mutation testing — sampling mutant-kill results as an additional signal, so portfolios can be evaluated on fault-detection, not just code coverage — was discussed during design as a likely next project, but it has not been designed or implemented. It remains a candidate follow-on, along with historical CI failure import, changed-code test selection, and additional language collectors. Each would be its own design and implementation effort built on top of V1's observation model.
+Mutation testing — sampling mutant-kill results as an additional signal — is available as the separate, opt-in `testsweeper mutate` step described above, but it's deliberately narrow: a tie-break among coverage-equivalent tests inside Exact's greedy selection, not a general fault-detection evaluation of every portfolio or a code-quality score. Historical CI failure import, changed-code test selection, and additional language collectors remain candidate follow-ons, each its own design and implementation effort built on top of V1's observation model.
 
 ## Reference
 
@@ -164,6 +190,7 @@ npm ci
 npx playwright install chromium
 npx playwright test
 TESTSWEEPER_E2E=1 cargo test --test e2e analyzes_fixture_workspace_and_certifies_exact_without_ignored_tests -- --ignored --exact
+TESTSWEEPER_E2E=1 cargo test --test mutate mutate_scores_and_reorders_the_ambiguous_middle -- --ignored --exact
 ```
 
-The ignored release test enforces a 30-second/1-GiB optimizer budget for a deterministic 10,000-test, 250,000-element, one-percent-density matrix. The browser suite uses a 10,000-test report fixture and enforces a 25-MiB file budget plus a two-second first interaction from navigation start.
+The ignored release test enforces a 30-second/1-GiB optimizer budget for a deterministic 10,000-test, 250,000-element, one-percent-density matrix. The browser suite uses a 10,000-test report fixture and enforces a 25-MiB file budget plus a two-second first interaction from navigation start. The `TESTSWEEPER_E2E` tests exercise the real toolchain (`cargo-nextest`, `cargo-llvm-cov`, and, for the `mutate` test, `cargo-mutants`) against a fixture workspace rather than mocks.

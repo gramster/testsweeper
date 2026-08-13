@@ -91,6 +91,14 @@
       ['Estimated work', formatDuration(overview.exact_work_ms), `${savedPercent.toFixed(1)}% below full summed work`],
       ['Signal elements', overview.signal_elements, `${overview.diagnostic_count} diagnostics`],
     ];
+    if (report.mutation_summary) {
+      const summary = report.mutation_summary;
+      metrics.push([
+        'Mutants tested',
+        summary.tested,
+        `${summary.generated} generated · ${summary.dropped_by_budget} dropped by budget`,
+      ]);
+    }
     const grid = document.getElementById('overview-metrics');
     grid.replaceChildren();
     for (const [label, value, note] of metrics) {
@@ -267,6 +275,9 @@
       detail.append(text('p', `Outcome: ${test.outcome} · ordinary ${formatDuration(test.duration_ms)} · instrumented ${formatDuration(test.instrumented_duration_ms)}`));
       detail.append(text('p', `Unique contribution: ${test.unique_contribution} elements`));
       detail.append(text('p', `Stability: ${test.stability}`));
+      if (test.mutation_quality !== null && test.mutation_quality !== undefined) {
+        detail.append(text('p', `Mutation quality: ${formatPercent(test.mutation_quality)}`));
+      }
       if (test.dominated_by) detail.append(text('p', `Dominated by: ${test.dominated_by}`));
       detail.append(text('h3', 'Portfolio membership'));
       detail.append(text('p', test.memberships.join(', ') || 'Not selected'));

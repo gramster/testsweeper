@@ -53,6 +53,22 @@ pub struct StoredSignalElement {
     pub display: BTreeMap<String, String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MutantRecord {
+    pub mutant_id: String,
+    pub file: String,
+    pub span: crate::rust::SourceSpan,
+    pub genre: String,
+    pub diff: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MutantOutcome {
+    Killed,
+    Survived,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredCampaign {
     pub campaign: Campaign,
@@ -157,6 +173,23 @@ pub(crate) fn outcome_from_str(value: &str) -> StoreResult<Outcome> {
         "interrupted" => Ok(Outcome::Interrupted),
         _ => Err(StoreError::InvalidFingerprintInput(format!(
             "unknown outcome {value:?}"
+        ))),
+    }
+}
+
+pub(crate) fn mutant_outcome_to_str(outcome: MutantOutcome) -> &'static str {
+    match outcome {
+        MutantOutcome::Killed => "killed",
+        MutantOutcome::Survived => "survived",
+    }
+}
+
+pub(crate) fn mutant_outcome_from_str(value: &str) -> StoreResult<MutantOutcome> {
+    match value {
+        "killed" => Ok(MutantOutcome::Killed),
+        "survived" => Ok(MutantOutcome::Survived),
+        _ => Err(StoreError::InvalidFingerprintInput(format!(
+            "unknown mutant outcome {value:?}"
         ))),
     }
 }

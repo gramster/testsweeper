@@ -11,12 +11,14 @@ use uuid::Uuid;
 
 pub use v1::{
     AnalysisArtifactV1, BitmapV1, BuildPlatformV1, CampaignPhaseV1, CampaignStatusV1, CampaignV1,
-    DiagnosticV1, OutcomeV1, ParetoPointV1, PortfolioEvidenceV1, PortfolioNameV1, PortfolioV1,
-    SelectionEvidenceV1, SignalElementV1, SignalFamilyV1, TestKeyV1, TestObservationV1,
-    ValidationV1,
+    DiagnosticV1, MutationSummaryV1, OutcomeV1, ParetoPointV1, PortfolioEvidenceV1,
+    PortfolioNameV1, PortfolioV1, SelectionEvidenceV1, SignalElementV1, SignalFamilyV1, TestKeyV1,
+    TestObservationV1, ValidationV1,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+// `Eq` is deliberately not derived here: `AnalysisArtifactV1` now carries an
+// `Option<f64>` (mutation quality) with no `Eq` impl.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct ArtifactEnvelope {
     pub schema_major: u16,
     pub schema_minor: u16,

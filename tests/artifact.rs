@@ -350,6 +350,7 @@ fn fixture_artifact() -> ArtifactEnvelope {
                     (SignalFamilyV1::Regions, bitmap(&[1, 2, 3])),
                     (SignalFamilyV1::Branches, bitmap(&[10, 11])),
                 ]),
+                mutation_quality: None,
             },
             TestObservationV1 {
                 key: (&test_key("crate-a", "beta")).into(),
@@ -360,6 +361,7 @@ fn fixture_artifact() -> ArtifactEnvelope {
                     (SignalFamilyV1::Regions, bitmap(&[3, 4])),
                     (SignalFamilyV1::Branches, bitmap(&[11, 12])),
                 ]),
+                mutation_quality: None,
             },
         ],
         signal_elements: vec![
@@ -470,6 +472,7 @@ fn fixture_artifact() -> ArtifactEnvelope {
             detail_path: Some("diagnostics/exact.txt".to_owned()),
             truncated: false,
         }],
+        mutation_summary: None,
     })
 }
 

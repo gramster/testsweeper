@@ -6,7 +6,8 @@ use testsweeper::model::{
     SignalElementDescriptor, SignalFamily, TestKey, TestObservation,
 };
 use testsweeper::store::{
-    CampaignSeed, EnvironmentKey, FingerprintInput, RefreshMode, Store, compute_fingerprints,
+    CampaignSeed, EnvironmentKey, FingerprintInput, MutantOutcome, MutantRecord, RefreshMode,
+    Store, compute_fingerprints,
 };
 
 #[test]
@@ -57,6 +58,172 @@ fn complete_campaign_is_reused_until_refresh_forces_a_new_campaign() {
         .unwrap();
     assert_ne!(refreshed.id, first.id);
     assert_eq!(refreshed.status, CampaignStatus::InProgress);
+}
+
+#[test]
+fn mutant_results_resume_and_score_correctly() {
+    let temp = tempdir().unwrap();
+    let mut store = Store::open(temp.path().join("cache.sqlite")).unwrap();
+    let campaign = store
+        .begin_or_resume(&seed("sha256:first", "semantic-a"), RefreshMode::Reuse)
+        .unwrap();
+
+    let mutant = MutantRecord {
+        mutant_id: "src/lib.rs:2:5: replace foo -> bool with true".to_owned(),
+        file: "src/lib.rs".to_owned(),
+        span: testsweeper::rust::SourceSpan::new(2, 5, 4, 1),
+        genre: "FnValue".to_owned(),
+        diff: "--- a\n+++ b\n".to_owned(),
+    };
+    store.save_mutant(&campaign.id, &mutant).unwrap();
+    store.save_mutant(&campaign.id, &mutant).unwrap(); // idempotent, must not error or duplicate
+
+    let killer = test_key("crate::a");
+    let survivor = test_key("crate::b");
+    store
+        .save_mutant_result(
+            &campaign.id,
+            &mutant.mutant_id,
+            &killer,
+            MutantOutcome::Killed,
+        )
+        .unwrap();
+    store
+        .save_mutant_result(
+            &campaign.id,
+            &mutant.mutant_id,
+            &survivor,
+            MutantOutcome::Survived,
+        )
+        .unwrap();
+
+    let completed = store.completed_mutant_results(&campaign.id).unwrap();
+    assert_eq!(completed.len(), 2);
+    assert!(completed.contains(&(mutant.mutant_id.clone(), killer.clone())));
+    assert!(completed.contains(&(mutant.mutant_id.clone(), survivor.clone())));
+
+    let results = store.mutant_results(&campaign.id).unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results.contains(&(
+        mutant.mutant_id.clone(),
+        killer.clone(),
+        MutantOutcome::Killed
+    )));
+    assert!(results.contains(&(
+        mutant.mutant_id.clone(),
+        survivor.clone(),
+        MutantOutcome::Survived
+    )));
+
+    // save_mutant_result upserts: re-saving the survivor as killed must
+    // overwrite the prior outcome, not add a second row.
+    store
+        .save_mutant_result(
+            &campaign.id,
+            &mutant.mutant_id,
+            &survivor,
+            MutantOutcome::Killed,
+        )
+        .unwrap();
+    let updated_results = store.mutant_results(&campaign.id).unwrap();
+    assert_eq!(updated_results.len(), 2);
+    assert!(updated_results.contains(&(
+        mutant.mutant_id.clone(),
+        survivor.clone(),
+        MutantOutcome::Killed
+    )));
+    assert!(!updated_results.contains(&(
+        mutant.mutant_id.clone(),
+        survivor.clone(),
+        MutantOutcome::Survived
+    )));
+
+    let stored = store.stored_mutants(&campaign.id).unwrap();
+    assert_eq!(stored, vec![mutant]);
+}
+
+#[test]
+fn clear_mutants_discards_the_campaigns_mutants_and_their_results() {
+    let temp = tempdir().unwrap();
+    let mut store = Store::open(temp.path().join("cache.sqlite")).unwrap();
+    let campaign = store
+        .begin_or_resume(&seed("sha256:first", "semantic-a"), RefreshMode::Reuse)
+        .unwrap();
+    let other = store
+        .begin_or_resume(&seed("sha256:second", "semantic-b"), RefreshMode::Reuse)
+        .unwrap();
+    let mutant = MutantRecord {
+        mutant_id: "src/lib.rs:2:5: replace foo -> bool with true".to_owned(),
+        file: "src/lib.rs".to_owned(),
+        span: testsweeper::rust::SourceSpan::new(2, 5, 4, 1),
+        genre: "FnValue".to_owned(),
+        diff: "--- a\n+++ b\n".to_owned(),
+    };
+    for id in [&campaign.id, &other.id] {
+        store.save_mutant(id, &mutant).unwrap();
+        store
+            .save_mutant_result(
+                id,
+                &mutant.mutant_id,
+                &test_key("crate::a"),
+                MutantOutcome::Killed,
+            )
+            .unwrap();
+    }
+
+    store.clear_mutants(&campaign.id).unwrap();
+
+    assert!(store.stored_mutants(&campaign.id).unwrap().is_empty());
+    assert!(
+        store.mutant_results(&campaign.id).unwrap().is_empty(),
+        "results must be deleted too, not orphaned by a cascade that never fires"
+    );
+    assert_eq!(store.stored_mutants(&other.id).unwrap(), vec![mutant]);
+    assert_eq!(store.mutant_results(&other.id).unwrap().len(), 1);
+}
+
+#[test]
+fn mutant_writes_make_their_campaign_the_latest() {
+    let temp = tempdir().unwrap();
+    let mut store = Store::open(temp.path().join("cache.sqlite")).unwrap();
+
+    let older = store
+        .begin_or_resume(&seed("sha256:older", "semantic-older"), RefreshMode::Reuse)
+        .unwrap();
+    let newer = store
+        .begin_or_resume(&seed("sha256:newer", "semantic-newer"), RefreshMode::Reuse)
+        .unwrap();
+    assert_eq!(store.latest_campaign_id().unwrap(), Some(newer.id.clone()));
+
+    let mutant = MutantRecord {
+        mutant_id: "src/lib.rs:2:5: replace foo -> bool with true".to_owned(),
+        file: "src/lib.rs".to_owned(),
+        span: testsweeper::rust::SourceSpan::new(2, 5, 4, 1),
+        genre: "FnValue".to_owned(),
+        diff: "--- a\n+++ b\n".to_owned(),
+    };
+    store.save_mutant(&older.id, &mutant).unwrap();
+
+    assert_eq!(
+        store.latest_campaign_id().unwrap(),
+        Some(older.id.clone()),
+        "saving a mutant on the older campaign must make it the latest again"
+    );
+
+    store
+        .save_mutant_result(
+            &older.id,
+            &mutant.mutant_id,
+            &test_key("crate::a"),
+            MutantOutcome::Killed,
+        )
+        .unwrap();
+
+    assert_eq!(
+        store.latest_campaign_id().unwrap(),
+        Some(older.id),
+        "saving a mutant result must also refresh the campaign's recency"
+    );
 }
 
 #[test]

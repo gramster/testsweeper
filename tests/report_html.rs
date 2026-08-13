@@ -110,6 +110,37 @@ fn embedded_json_escapes_html_delimiters_and_javascript_line_separators() {
 }
 
 #[test]
+fn mutation_quality_appears_in_the_embedded_projection_when_present() {
+    let mut artifact = complete_fixture();
+    artifact.analysis.tests[0].mutation_quality = Some(0.75);
+    artifact.analysis.mutation_summary = Some(testsweeper::artifact::MutationSummaryV1 {
+        generated: 12,
+        tested: 10,
+        dropped_by_budget: 2,
+    });
+
+    let html = render_html(&artifact).unwrap();
+    let data = embedded_data(&html);
+
+    assert_eq!(data["tests"][0]["mutation_quality"], 75.0);
+    assert_eq!(data["mutation_summary"]["generated"], 12);
+    assert_eq!(data["mutation_summary"]["tested"], 10);
+    assert_eq!(data["mutation_summary"]["dropped_by_budget"], 2);
+}
+
+#[test]
+fn mutation_quality_is_absent_and_report_is_unaffected_when_no_mutate_run_has_happened() {
+    let artifact = complete_fixture();
+
+    let html = render_html(&artifact).unwrap();
+    let data = embedded_data(&html);
+
+    assert!(data["mutation_summary"].is_null());
+    assert!(data["tests"][0]["mutation_quality"].is_null());
+    assert!(data["tests"][1]["mutation_quality"].is_null());
+}
+
+#[test]
 fn compact_fixture_is_small_and_rendering_is_deterministic() {
     let artifact = complete_fixture();
     let first = render_html(&artifact).unwrap();

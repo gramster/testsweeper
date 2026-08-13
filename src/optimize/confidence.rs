@@ -282,7 +282,7 @@ impl Ord for ScoredTest {
 fn preference_ranks(input: &OptimizationInput) -> Vec<usize> {
     let mut preferred = (0..input.tests.len()).collect::<Vec<_>>();
     preferred.sort_by(|left, right| {
-        preferred_test_order(&input.tests[*left], &input.tests[*right])
+        crate::optimize::preferred_test_order(&input.tests[*left], &input.tests[*right])
             .then_with(|| right.cmp(left))
     });
     let mut ranks = vec![0; input.tests.len()];
@@ -350,7 +350,7 @@ fn build_evidence(
         .iter()
         .filter(|test| !selected_set.contains(&test.key))
         .collect::<Vec<_>>();
-    unselected.sort_by(|left, right| preferred_test_order(left, right));
+    unselected.sort_by(|left, right| crate::optimize::preferred_test_order(left, right));
 
     for test in unselected {
         let evidence_kind = dominated
@@ -365,13 +365,6 @@ fn build_evidence(
     }
 
     evidence
-}
-
-fn preferred_test_order(left: &OptimizationTest, right: &OptimizationTest) -> Ordering {
-    left.cost_ms
-        .cmp(&right.cost_ms)
-        .then_with(|| right.stability_samples.cmp(&left.stability_samples))
-        .then_with(|| left.key.cmp(&right.key))
 }
 
 fn meets_required(covered: &SignalSet, required: &BTreeMap<SignalFamily, u64>) -> bool {
@@ -693,7 +686,7 @@ mod tests {
                 .max_by(|(left, left_score), (right, right_score)| {
                     left_score
                         .total_cmp(right_score)
-                        .then_with(|| super::preferred_test_order(right, left))
+                        .then_with(|| crate::optimize::preferred_test_order(right, left))
                 })
                 .map(|(test, _)| test)
                 .ok_or(crate::optimize::OptimizeError::IncompleteCoverage)?;
@@ -731,6 +724,7 @@ mod tests {
             key: key(name),
             cost_ms,
             stability_samples,
+            mutation_quality: None,
             signals,
         }
     }
